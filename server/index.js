@@ -35,7 +35,7 @@ app.use(cookieParser());
 app.use(express.json({ limit: '50mb' }));
 
 // ─── Authentication & JWT Configuration ──────────────────────────────────────
-const JWT_SECRET = process.env.JWT_SECRET || (IS_PROD ? null : 'oncopath_precision_oncology_jwt_secret_key_2026_secure_biomedical');
+const JWT_SECRET = process.env.JWT_SECRET || (IS_PROD ? null : 'oncopath_local_dev_secret_only_set_env_before_deploy');
 if (!JWT_SECRET) {
   console.error('[FATAL] JWT_SECRET environment variable must be set when NODE_ENV=production.');
   process.exit(1);
@@ -127,36 +127,130 @@ const cellsForDrugMap = new Map();  // drug -> Set of tested cells
 // ─── Data loader ─────────────────────────────────────────────────────────────
 const DATA_FILE_PATH = path.resolve(__dirname, process.env.DATA_PATH || '../input.txt');
 const META_FILE_PATH = path.resolve(__dirname, process.env.META_PATH || './metadata.csv');
+const DEFAULT_ZENODO_URL = 'https://zenodo.org/records/7532963/files/input.zip?download=1';
+
+async function extractInputFromZip(zipPath, targetTxtPath, targetName = 'input.txt') {
+  const stat = fs.statSync(zipPath);
+  const tailSize = Math.min(stat.size, 65557);
+  const fd = fs.openSync(zipPath, 'r');
+  try {
+    const tailBuf = Buffer.alloc(tailSize);
+    fs.readSync(fd, tailBuf, 0, tailSize, stat.size - tailSize);
+    let eocdOffset = -1;
+    for (let i = tailSize - 22; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdOffset = i;
+        break;
+      }
+    }
+    if (eocdOffset === -1) throw new Error('Invalid ZIP archive: End of Central Directory not found.');
+    const cdSize = tailBuf.readUInt32LE(eocdOffset + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdOffset + 16);
+    const cdBuf = Buffer.alloc(cdSize);
+    fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
+
+    let pos = 0;
+    let found = null;
+    while (pos + 46 <= cdBuf.length) {
+      if (cdBuf.readUInt32LE(pos) !== 0x02014b50) break;
+      const compressionMethod = cdBuf.readUInt16LE(pos + 10);
+      const compSize = cdBuf.readUInt32LE(pos + 20);
+      const fnameLen = cdBuf.readUInt16LE(pos + 28);
+      const extraLen = cdBuf.readUInt16LE(pos + 30);
+      const commentLen = cdBuf.readUInt16LE(pos + 32);
+      const localHeaderOffset = cdBuf.readUInt32LE(pos + 42);
+      const fname = cdBuf.toString('utf8', pos + 46, pos + 46 + fnameLen);
+      const base = path.posix.basename(fname.replace(/\\/g, '/')).toLowerCase();
+      if (base === targetName.toLowerCase()) {
+        found = { compressionMethod, compSize, localHeaderOffset, fname };
+        break;
+      }
+      pos += 46 + fnameLen + extraLen + commentLen;
+    }
+    if (!found) throw new Error(`Entry "${targetName}" not found inside ZIP archive.`);
+
+    const lfh = Buffer.alloc(30);
+    fs.readSync(fd, lfh, 0, 30, found.localHeaderOffset);
+    if (lfh.readUInt32LE(0) !== 0x04034b50) throw new Error('Invalid local ZIP header.');
+    const lFnameLen = lfh.readUInt16LE(26);
+    const lExtraLen = lfh.readUInt16LE(28);
+    const dataStart = found.localHeaderOffset + 30 + lFnameLen + lExtraLen;
+    const dataEnd = dataStart + found.compSize - 1;
+
+    const tmpOut = `${targetTxtPath}.tmp`;
+    const readStream = fs.createReadStream(zipPath, { start: dataStart, end: dataEnd });
+    try {
+      if (found.compressionMethod === 8) {
+        await pipeline(readStream, zlib.createInflateRaw(), fs.createWriteStream(tmpOut));
+      } else if (found.compressionMethod === 0) {
+        await pipeline(readStream, fs.createWriteStream(tmpOut));
+      } else {
+        throw new Error(`Unsupported ZIP compression method ${found.compressionMethod}`);
+      }
+      fs.renameSync(tmpOut, targetTxtPath);
+    } catch (err) {
+      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+      throw err;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 async function ensureDataset() {
   if (fs.existsSync(DATA_FILE_PATH)) return;
-  const dataUrl = (process.env.DATA_URL || '').trim();
+
+  // Check if local input.zip exists alongside DATA_FILE_PATH
+  const localZipPath = path.join(path.dirname(DATA_FILE_PATH), 'input.zip');
+  if (fs.existsSync(localZipPath)) {
+    console.log(`Found ${localZipPath}; extracting ${path.basename(DATA_FILE_PATH)} …`);
+    await extractInputFromZip(localZipPath, DATA_FILE_PATH, path.basename(DATA_FILE_PATH));
+    console.log('Extracted dataset from local input.zip successfully.');
+    return;
+  }
+
+  const dataUrl = (process.env.DATA_URL || (IS_PROD ? DEFAULT_ZENODO_URL : '')).trim();
   if (!dataUrl) {
     throw new Error(
-      `Dataset not found at ${DATA_FILE_PATH}. Place input.txt locally or set DATA_URL in production environment variables.`
+      `Dataset not found at ${DATA_FILE_PATH}. Download input.zip from https://zenodo.org/records/7532963 and extract input.txt, or set DATA_URL.`
     );
   }
-  console.log(`Dataset not found locally; downloading from DATA_URL to ${DATA_FILE_PATH} …`);
+
+  console.log(`Dataset not found locally; downloading from ${dataUrl} …`);
   fs.mkdirSync(path.dirname(DATA_FILE_PATH), { recursive: true });
-  const res = await fetch(dataUrl);
+  const res = await fetch(dataUrl, { redirect: 'follow' });
   if (!res.ok || !res.body) {
     throw new Error(`Failed to download dataset from DATA_URL (HTTP ${res.status})`);
   }
-  const tmpPath = `${DATA_FILE_PATH}.tmp`;
-  const isGzip = dataUrl.toLowerCase().split('?')[0].endsWith('.gz');
+
+  const urlPath = dataUrl.toLowerCase().split('?')[0];
+  const isZip = urlPath.endsWith('.zip') || (res.headers.get('content-disposition') || '').toLowerCase().includes('.zip');
+  const isGzip = !isZip && (urlPath.endsWith('.gz') || (res.headers.get('content-disposition') || '').toLowerCase().includes('.gz'));
+
   const nodeStream = Readable.fromWeb(res.body);
-  try {
-    if (isGzip) {
-      await pipeline(nodeStream, zlib.createGunzip(), fs.createWriteStream(tmpPath));
-    } else {
-      await pipeline(nodeStream, fs.createWriteStream(tmpPath));
+  if (isZip) {
+    const tmpZip = `${DATA_FILE_PATH}.zip.tmp`;
+    try {
+      await pipeline(nodeStream, fs.createWriteStream(tmpZip));
+      await extractInputFromZip(tmpZip, DATA_FILE_PATH, path.basename(DATA_FILE_PATH));
+    } finally {
+      if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip);
     }
-    fs.renameSync(tmpPath, DATA_FILE_PATH);
-    console.log('Dataset downloaded and extracted successfully.');
-  } catch (err) {
-    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    throw err;
+  } else {
+    const tmpPath = `${DATA_FILE_PATH}.tmp`;
+    try {
+      if (isGzip) {
+        await pipeline(nodeStream, zlib.createGunzip(), fs.createWriteStream(tmpPath));
+      } else {
+        await pipeline(nodeStream, fs.createWriteStream(tmpPath));
+      }
+      fs.renameSync(tmpPath, DATA_FILE_PATH);
+    } catch (err) {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      throw err;
+    }
   }
+  console.log('Dataset downloaded and prepared successfully.');
 }
 
 async function loadData() {
