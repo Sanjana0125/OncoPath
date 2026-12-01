@@ -41,12 +41,26 @@ if (!JWT_SECRET) {
   process.exit(1);
 }
 const COOKIE_NAME = 'oncopath_token';
-const COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: IS_PROD,
-  sameSite: IS_PROD ? 'none' : 'lax',
-  maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-};
+
+function isHttpsRequest(req) {
+  const proto = String(req?.headers?.['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const origin = String(req?.headers?.origin || '').trim().toLowerCase();
+  return Boolean(req?.secure || proto === 'https' || origin.startsWith('https://'));
+}
+
+function getCookieOptions(req) {
+  const httpsReq = isHttpsRequest(req);
+  return {
+    httpOnly: true,
+    secure: IS_PROD || httpsReq,
+    sameSite: IS_PROD ? 'none' : 'lax',
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+  };
+}
 
 // Rate limiter for authentication routes (login / register)
 const authLimiter = rateLimit({
@@ -502,7 +516,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       { expiresIn: '7d' }
     );
 
-    res.cookie(COOKIE_NAME, token, COOKIE_OPTIONS);
+    res.cookie(COOKIE_NAME, token, getCookieOptions(req));
     res.status(201).json({
       message: 'Account registered successfully.',
       token,
@@ -548,7 +562,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       { expiresIn: '7d' }
     );
 
-    res.cookie(COOKIE_NAME, token, COOKIE_OPTIONS);
+    res.cookie(COOKIE_NAME, token, getCookieOptions(req));
     res.json({
       message: 'Logged in successfully.',
       token,
@@ -560,7 +574,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
 });
 
 app.post('/api/auth/logout', (req, res) => {
-  const { maxAge, ...clearOpts } = COOKIE_OPTIONS;
+  const { maxAge, ...clearOpts } = getCookieOptions(req);
   res.clearCookie(COOKIE_NAME, clearOpts);
   res.json({ message: 'Logged out successfully.' });
 });
@@ -634,8 +648,11 @@ app.post('/api/predict', requireAuth, async (req, res) => {
           userEmail: req.user.email,
           userName: req.user.name,
           type: 'single',
+          analysisType: 'prediction',
           drug,
           cell,
+          selectedDrugs: [drug],
+          selectedCells: [cell],
           mean: data.mean,
           predicted_neg_log_ic50: data.mean,
           estimated_ic50_um: estIC50uM,
@@ -1011,6 +1028,78 @@ function resolveUncertaintyFields(d) {
   return { uncertainty_level: null, uncertainty_label: null };
 }
 
+const VALID_ANALYSIS_TYPES = new Set([
+  'prediction',
+  'drug_ranking',
+  'cell_ranking',
+  'drug_comparison',
+  'cell_comparison',
+]);
+
+function getAnalysisType(doc) {
+  if (!doc) return 'prediction';
+  if (VALID_ANALYSIS_TYPES.has(doc.analysisType)) return doc.analysisType;
+  if (doc.type === 'comparison' || doc.comparison_meta) {
+    return doc.comparison_meta?.mode === 'cells' ? 'cell_comparison' : 'drug_comparison';
+  }
+  if (doc.type === 'ranking' || doc.ranking_meta) {
+    return doc.ranking_meta?.mode === 'cells' ? 'cell_ranking' : 'drug_ranking';
+  }
+  return 'prediction';
+}
+
+function getLegacyTypeForAnalysis(analysisType) {
+  if (analysisType === 'drug_ranking' || analysisType === 'cell_ranking') return 'ranking';
+  if (analysisType === 'drug_comparison' || analysisType === 'cell_comparison') return 'comparison';
+  return 'single';
+}
+
+function serializeHistoryDoc(d) {
+  const analysisType = getAnalysisType(d);
+  const type = getLegacyTypeForAnalysis(analysisType);
+  const meanVal = d.mean ?? d.predicted_neg_log_ic50 ?? null;
+  const dStats = (analysisType === 'prediction' && d.drug) ? drugStats.get(d.drug) : null;
+  const zScore = d.z_score ?? (analysisType === 'prediction' && dStats && meanVal != null && dStats.std > 0
+    ? (meanVal - dStats.mean) / dStats.std
+    : null);
+  const unc = resolveUncertaintyFields(d);
+  const tRef = (analysisType === 'prediction' && d.drug) ? drugResponses.get(d.drug) : null;
+  const thresholds = (d.thresholds?.q25 != null && d.thresholds?.q75 != null)
+    ? d.thresholds
+    : (tRef ? { q25: tRef.q25, q75: tRef.q75 } : null);
+
+  return {
+    _id: d._id.toString(),
+    userId: d.userId,
+    type,
+    analysisType,
+    drug: d.drug ?? null,
+    cell: d.cell ?? null,
+    selectedDrugs: d.selectedDrugs ?? null,
+    selectedCells: d.selectedCells ?? null,
+    mean: meanVal,
+    predicted_neg_log_ic50: d.predicted_neg_log_ic50 ?? d.mean ?? null,
+    estimated_ic50_um: d.estimated_ic50_um ?? (meanVal != null ? Math.pow(10, -meanVal) : null),
+    actual_ic50: d.actual_ic50 ?? null,
+    z_score: zScore,
+    drug_mean: d.drug_mean ?? dStats?.mean ?? null,
+    drug_std: d.drug_std ?? dStats?.std ?? null,
+    sensitivity_label: d.sensitivity_label ?? null,
+    uncertainty_level: unc.uncertainty_level,
+    uncertainty_label: unc.uncertainty_label,
+    std: d.std ?? null,
+    lower_ci: d.lower_ci ?? null,
+    upper_ci: d.upper_ci ?? null,
+    residual: d.residual ?? (d.actual_ic50 != null && meanVal != null ? Math.abs(meanVal - d.actual_ic50) : null),
+    thresholds,
+    meta: d.meta ?? null,
+    shap: d.shap ?? null,
+    ranking_meta: d.ranking_meta ?? null,
+    comparison_meta: d.comparison_meta ?? null,
+    timestamp: d.timestamp ? new Date(d.timestamp).getTime() : Date.now(),
+  };
+}
+
 // ─── API: Prediction History (Personalized & Isolated by User) ─────────────
 app.get('/api/history', requireAuth, async (req, res) => {
   if (!predictionsCol) {
@@ -1024,47 +1113,58 @@ app.get('/api/history', requireAuth, async (req, res) => {
       .limit(200)
       .toArray();
 
-    const history = docs.map(d => {
-      const type = d.type || (d.ranking_meta ? 'ranking' : 'single');
-      const meanVal = d.mean ?? d.predicted_neg_log_ic50;
-      const dStats = (type === 'single' && d.drug) ? drugStats.get(d.drug) : null;
-      const zScore = d.z_score ?? (type === 'single' && dStats && meanVal != null && dStats.std > 0
-        ? (meanVal - dStats.mean) / dStats.std
-        : null);
-      const unc = resolveUncertaintyFields(d);
-      const tRef = (type === 'single' && d.drug) ? drugResponses.get(d.drug) : null;
-      const thresholds = (d.thresholds?.q25 != null && d.thresholds?.q75 != null)
-        ? d.thresholds
-        : (tRef ? { q25: tRef.q25, q75: tRef.q75 } : null);
-
-      return {
-        _id: d._id.toString(),
-        userId: d.userId,
-        type,
-        drug: d.drug,
-        cell: d.cell,
-        mean: meanVal,
-        predicted_neg_log_ic50: d.predicted_neg_log_ic50 ?? d.mean,
-        estimated_ic50_um: d.estimated_ic50_um ?? (meanVal != null ? Math.pow(10, -meanVal) : null),
-        actual_ic50: d.actual_ic50,
-        z_score: zScore,
-        sensitivity_label: d.sensitivity_label,
-        uncertainty_level: unc.uncertainty_level,
-        uncertainty_label: unc.uncertainty_label,
-        std: d.std,
-        lower_ci: d.lower_ci,
-        upper_ci: d.upper_ci,
-        residual: d.residual ?? (d.actual_ic50 != null && meanVal != null ? Math.abs(meanVal - d.actual_ic50) : null),
-        thresholds,
-        meta: d.meta,
-        ranking_meta: d.ranking_meta,
-        timestamp: d.timestamp ? new Date(d.timestamp).getTime() : Date.now(),
-      };
-    });
-
-    res.json({ connected: true, source: 'mongodb', history });
+    res.json({ connected: true, source: 'mongodb', history: docs.map(serializeHistoryDoc) });
   } catch (err) {
     res.status(500).json({ error: 'Failed to retrieve prediction history', details: err.message });
+  }
+});
+
+app.get('/api/history/:id', requireAuth, async (req, res) => {
+  if (!predictionsCol) {
+    return res.status(503).json({ error: 'Database service unavailable.' });
+  }
+  try {
+    let qId;
+    try {
+      qId = new ObjectId(req.params.id);
+    } catch {
+      return res.status(400).json({ error: 'Invalid history record ID' });
+    }
+    const doc = await predictionsCol.findOne({ _id: qId, userId: req.user.id });
+    if (!doc) {
+      return res.status(404).json({ error: 'Record not found or unauthorized' });
+    }
+    res.json({ record: serializeHistoryDoc(doc) });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to retrieve history record', details: err.message });
+  }
+});
+
+app.patch('/api/history/:id/shap', requireAuth, async (req, res) => {
+  if (!predictionsCol) {
+    return res.json({ connected: false, updated: false });
+  }
+  try {
+    let qId;
+    try {
+      qId = new ObjectId(req.params.id);
+    } catch {
+      return res.status(400).json({ error: 'Invalid history record ID' });
+    }
+    const shapPayload = req.body?.shap;
+    if (!shapPayload || !Array.isArray(shapPayload.features)) {
+      return res.status(400).json({ error: 'Valid shap payload is required' });
+    }
+    const result = await predictionsCol.updateOne(
+      { _id: qId, userId: req.user.id },
+      { $set: { shap: shapPayload } }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: 'Record not found or unauthorized' });
+    }
+    res.json({ connected: true, updated: true });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to update SHAP snapshot', details: err.message });
   }
 });
 
@@ -1073,57 +1173,88 @@ app.post('/api/history', requireAuth, async (req, res) => {
     return res.status(200).json({ connected: false, saved: false, message: 'MongoDB not connected, client storage in use.' });
   }
   try {
-    const entry = req.body;
-    const isRanking = entry.type === 'ranking' || Boolean(entry.ranking_meta);
+    const entry = req.body || {};
+    const analysisType = getAnalysisType(entry);
+    const legacyType = getLegacyTypeForAnalysis(analysisType);
 
-    if (!isRanking && (!entry.drug || !entry.cell)) {
+    if (analysisType === 'prediction' && (!entry.drug || !entry.cell)) {
       return res.status(400).json({ error: 'drug and cell required for single prediction' });
+    }
+    if ((analysisType === 'drug_ranking' || analysisType === 'cell_ranking') && !entry.ranking_meta?.target) {
+      return res.status(400).json({ error: 'ranking_meta.target required for ranking analysis' });
+    }
+    if ((analysisType === 'drug_comparison' || analysisType === 'cell_comparison') && !entry.comparison_meta?.target) {
+      return res.status(400).json({ error: 'comparison_meta.target required for comparison analysis' });
     }
 
     const unc = resolveUncertaintyFields(entry);
+    const requestId = entry.clientRequestId || null;
+    const meanVal = entry.mean ?? entry.predicted_neg_log_ic50 ?? null;
     const doc = {
       userId: req.user.id,
       userEmail: req.user.email,
       userName: req.user.name,
-      type: isRanking ? 'ranking' : 'single',
+      type: legacyType,
+      analysisType,
       drug: entry.drug || null,
       cell: entry.cell || null,
-      mean: entry.mean ?? entry.predicted_neg_log_ic50 ?? null,
-      predicted_neg_log_ic50: entry.predicted_neg_log_ic50 ?? entry.mean ?? null,
-      estimated_ic50_um: entry.estimated_ic50_um ?? (entry.mean != null ? Math.pow(10, -entry.mean) : null),
+      selectedDrugs: Array.isArray(entry.selectedDrugs) ? entry.selectedDrugs : (entry.drug ? [entry.drug] : []),
+      selectedCells: Array.isArray(entry.selectedCells) ? entry.selectedCells : (entry.cell ? [entry.cell] : []),
+      mean: meanVal,
+      predicted_neg_log_ic50: entry.predicted_neg_log_ic50 ?? meanVal,
+      estimated_ic50_um: entry.estimated_ic50_um ?? (meanVal != null ? Math.pow(10, -meanVal) : null),
       actual_ic50: entry.actual_ic50 ?? null,
       z_score: entry.z_score ?? null,
+      drug_mean: entry.drug_mean ?? null,
+      drug_std: entry.drug_std ?? null,
       sensitivity_label: entry.sensitivity_label ?? null,
       uncertainty_level: unc.uncertainty_level,
       uncertainty_label: unc.uncertainty_label,
       std: entry.std ?? null,
       lower_ci: entry.lower_ci ?? null,
       upper_ci: entry.upper_ci ?? null,
-      residual: entry.residual ?? (entry.actual_ic50 != null && entry.mean != null ? Math.abs(entry.mean - entry.actual_ic50) : null),
+      residual: entry.residual ?? (entry.actual_ic50 != null && meanVal != null ? Math.abs(meanVal - entry.actual_ic50) : null),
       thresholds: entry.thresholds ?? null,
       meta: entry.meta ?? null,
+      shap: entry.shap ?? null,
       ranking_meta: entry.ranking_meta ?? null,
+      comparison_meta: entry.comparison_meta ?? null,
+      clientRequestId: requestId,
       timestamp: entry.timestamp ? new Date(entry.timestamp) : new Date(),
     };
 
-    // Deduplication guard: prevent accidental duplicate records inserted within 3000ms
-    const recentThreshold = new Date(Date.now() - 3000);
-    const duplicateQuery = {
-      userId: req.user.id,
-      type: doc.type,
-      timestamp: { $gte: recentThreshold },
-    };
-    if (doc.type === 'single') {
-      duplicateQuery.drug = doc.drug;
-      duplicateQuery.cell = doc.cell;
-    } else if (doc.ranking_meta) {
-      duplicateQuery['ranking_meta.target'] = doc.ranking_meta.target;
-      duplicateQuery['ranking_meta.mode'] = doc.ranking_meta.mode;
-    }
+    // Idempotency / deduplication guard:
+    // 1) Exact match on clientRequestId for this user
+    if (requestId) {
+      const idempExisting = await predictionsCol.findOne({ userId: req.user.id, clientRequestId: requestId });
+      if (idempExisting) {
+        return res.json({ connected: true, saved: true, id: idempExisting._id.toString(), duplicatePrevented: true });
+      }
+    } else {
+      // 2) Fallback time-window deduplication within 3000ms for rapid double-submits
+      const recentThreshold = new Date(Date.now() - 3000);
+      const duplicateQuery = {
+        userId: req.user.id,
+        analysisType,
+        timestamp: { $gte: recentThreshold },
+      };
+      if (analysisType === 'prediction') {
+        duplicateQuery.drug = doc.drug;
+        duplicateQuery.cell = doc.cell;
+      } else if (legacyType === 'ranking' && doc.ranking_meta) {
+        duplicateQuery['ranking_meta.target'] = doc.ranking_meta.target;
+        duplicateQuery['ranking_meta.mode'] = doc.ranking_meta.mode;
+        duplicateQuery['ranking_meta.direction'] = doc.ranking_meta.direction;
+        duplicateQuery['ranking_meta.limit'] = doc.ranking_meta.limit;
+      } else if (legacyType === 'comparison' && doc.comparison_meta) {
+        duplicateQuery['comparison_meta.target'] = doc.comparison_meta.target;
+        duplicateQuery['comparison_meta.mode'] = doc.comparison_meta.mode;
+      }
 
-    const existing = await predictionsCol.findOne(duplicateQuery);
-    if (existing) {
-      return res.json({ connected: true, saved: true, id: existing._id.toString(), duplicatePrevented: true });
+      const existing = await predictionsCol.findOne(duplicateQuery);
+      if (existing) {
+        return res.json({ connected: true, saved: true, id: existing._id.toString(), duplicatePrevented: true });
+      }
     }
 
     const result = await predictionsCol.insertOne(doc);

@@ -1,9 +1,9 @@
 import React from 'react';
-import { getUncertaintyInfo } from '../utils/api';
+import { getAnalysisType, getAnalysisTypeLabel, getUncertaintyInfo } from '../utils/api';
 
-export default function CommandCenterView({ history, stats, onNavigate, onClearHistory, onSelectPrediction, user }) {
+export default function CommandCenterView({ history, stats, onNavigate, onClearHistory, onSelectPrediction, onViewSavedResult, user }) {
   const userRuns = (history || []).filter(r => !r.demo);
-  const singleRuns = userRuns.filter(r => r.type !== 'ranking' && r.mean != null);
+  const singleRuns = userRuns.filter(r => getAnalysisType(r) === 'prediction' && r.mean != null);
 
   const lastIC50 = singleRuns[0]?.mean != null ? singleRuns[0].mean.toFixed(3) : '—';
 
@@ -88,27 +88,45 @@ export default function CommandCenterView({ history, stats, onNavigate, onClearH
             <p className="hint">No predictions yet. Run an analysis to see it here.</p>
           ) : (
             userRuns.slice(0, 8).map((r, i) => {
+              const aType = getAnalysisType(r);
+              const isPred = aType === 'prediction';
               const z = r.sensitivity_label;
-              const unc = r.type !== 'ranking' ? getUncertaintyInfo(r) : null;
+              const unc = isPred ? getUncertaintyInfo(r) : null;
+              const titleText = aType === 'drug_ranking' || aType === 'drug_comparison'
+                ? `${getAnalysisTypeLabel(aType)} · ${r.cell || r.ranking_meta?.target || r.comparison_meta?.target || '—'}`
+                : aType === 'cell_ranking' || aType === 'cell_comparison'
+                ? `${getAnalysisTypeLabel(aType)} · ${r.drug || r.ranking_meta?.target || r.comparison_meta?.target || '—'}`
+                : (r.drug || '—');
+              const subText = isPred
+                ? `${r.cell || '—'}${r.meta?.tissue ? ` · ${r.meta.tissue}` : ''}`
+                : aType === 'drug_ranking' || aType === 'cell_ranking'
+                ? `${r.ranking_meta?.items?.length || r.ranking_meta?.limit || 0} ranked items`
+                : `${r.comparison_meta?.items?.length || r.comparison_meta?.totalCount || 0} compared items`;
+
+              const handleOpen = () => {
+                if (onViewSavedResult) onViewSavedResult(r);
+                else if (r.drug && r.cell && onSelectPrediction) onSelectPrediction(r.drug, r.cell);
+              };
+
               return (
                 <div
                   className="rrow"
                   key={r._id || i}
-                  onClick={() => r.drug && r.cell && onSelectPrediction && onSelectPrediction(r.drug, r.cell)}
-                  style={{ cursor: r.drug && r.cell && onSelectPrediction ? 'pointer' : 'default' }}
-                  title={r.drug && r.cell ? 'Click to view this prediction' : ''}
+                  onClick={handleOpen}
+                  style={{ cursor: (onViewSavedResult || (r.drug && r.cell && onSelectPrediction)) ? 'pointer' : 'default' }}
+                  title="Click to view saved analysis results"
                 >
                   <div>
-                    <b>{r.drug || r.ranking_meta?.target || '—'}</b>
-                    <small>{r.cell || 'Ranking batch'} {r.meta?.tissue ? `· ${r.meta.tissue}` : ''}</small>
+                    <b>{titleText}</b>
+                    <small>{subText}</small>
                   </div>
                   <div className="c2">
                     {new Date(r.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                    <small>{unc && unc.level !== 'unknown' ? `MC Stability: ${unc.label}` : '−log₁₀(IC₅₀)'}</small>
+                    <small>{unc && unc.level !== 'unknown' ? `MC Stability: ${unc.label}` : getAnalysisTypeLabel(aType)}</small>
                   </div>
-                  <div className="ic c3">{r.mean?.toFixed(3) ?? '—'}</div>
+                  <div className="ic c3">{r.mean != null ? r.mean.toFixed(3) : '—'}</div>
                   <div className={`badge c4 ${z === 'Sensitive' ? 'b-green' : z === 'Resistant' ? 'b-red' : 'b-yellow'}`}>
-                    {z || '—'}
+                    {z || getAnalysisTypeLabel(aType)}
                   </div>
                 </div>
               );

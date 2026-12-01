@@ -12,6 +12,7 @@ import ResultsView        from './views/ResultsView';
 import GlossaryView       from './views/GlossaryView';
 import {
   api,
+  getAnalysisType,
   getStoredUser,
   setStoredAuth,
   clearStoredAuth,
@@ -41,6 +42,7 @@ export default function App() {
   const [stats, setStats] = useState(null);
   const [history, setHistory] = useState([]);
   const [activeSelection, setActiveSelection] = useState(null);
+  const [viewedRecord, setViewedRecord] = useState(null);
   const mainRef = useRef(null);
   const historyLoadedUserRef = useRef(null);
 
@@ -121,8 +123,23 @@ export default function App() {
   };
 
   const handleSelectPrediction = (drug, cell) => {
+    setViewedRecord(null);
     setActiveSelection({ drug, cell, _ts: Date.now() });
     setPage('prediction');
+    mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleViewSavedResult = (record) => {
+    if (!record) return;
+    const aType = getAnalysisType(record);
+    setViewedRecord({ record, _ts: Date.now() });
+    if (aType === 'drug_ranking' || aType === 'cell_ranking') {
+      setPage('ranking');
+    } else if (aType === 'drug_comparison' || aType === 'cell_comparison') {
+      setPage('compare');
+    } else {
+      setPage('prediction');
+    }
     mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -144,6 +161,7 @@ export default function App() {
     setUser(null);
     setHistory([]);
     setActiveSelection(null);
+    setViewedRecord(null);
     setPage('home');
   };
 
@@ -189,13 +207,13 @@ export default function App() {
   const renderPage = () => {
     switch (page) {
       case 'home':          return <HomeView onNavigate={navigate} user={user} />;
-      case 'command':       return <CommandCenterView history={history} stats={stats} user={user} onNavigate={navigate} onClearHistory={handleClearHistory} onSelectPrediction={handleSelectPrediction} />;
-      case 'prediction':    return <PredictionView drugs={drugs} cells={cells} history={history} setHistory={setHistory} initialSelection={activeSelection} user={user} />;
-      case 'ranking':       return <RankingView drugs={drugs} cells={cells} onSelectPrediction={handleSelectPrediction} user={user} setHistory={setHistory} />;
+      case 'command':       return <CommandCenterView history={history} stats={stats} user={user} onNavigate={navigate} onClearHistory={handleClearHistory} onSelectPrediction={handleSelectPrediction} onViewSavedResult={handleViewSavedResult} />;
+      case 'prediction':    return <PredictionView drugs={drugs} cells={cells} history={history} setHistory={setHistory} initialSelection={activeSelection} viewedRecord={viewedRecord} user={user} />;
+      case 'ranking':       return <RankingView drugs={drugs} cells={cells} onSelectPrediction={handleSelectPrediction} viewedRecord={viewedRecord} user={user} setHistory={setHistory} />;
       case 'compare':
-      case 'compare-cells': return <CompareView drugs={drugs} cells={cells} initialMode={page === 'compare-cells' ? 'cells' : 'drugs'} />;
+      case 'compare-cells': return <CompareView drugs={drugs} cells={cells} initialMode={page === 'compare-cells' ? 'cells' : 'drugs'} setHistory={setHistory} viewedRecord={viewedRecord} />;
       case 'explorer':      return <ExplorerView drugs={drugs} cells={cells} stats={stats} onSelectPrediction={handleSelectPrediction} />;
-      case 'results':       return <ResultsView history={history} setHistory={setHistory} user={user} onNavigate={navigate} onSelectPrediction={handleSelectPrediction} />;
+      case 'results':       return <ResultsView history={history} setHistory={setHistory} user={user} onNavigate={navigate} onSelectPrediction={handleSelectPrediction} onViewSavedResult={handleViewSavedResult} />;
       case 'glossary':      return <GlossaryView />;
       default:              return <HomeView onNavigate={navigate} user={user} />;
     }

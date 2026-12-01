@@ -1,19 +1,68 @@
-import React, { useState } from 'react';
-import { zoneOf, downloadCSV, clearHistory, getUncertaintyInfo, formatMicroMolar, api } from '../utils/api';
+import React, { useState, useMemo } from 'react';
+import {
+  zoneOf,
+  downloadCSV,
+  clearHistory,
+  getUncertaintyInfo,
+  formatMicroMolar,
+  getAnalysisType,
+  getAnalysisTypeLabel,
+  exportHistoryRecordCSV,
+  api,
+} from '../utils/api';
 
-export default function ResultsView({ history, setHistory, user, onNavigate, onSelectPrediction }) {
-  const [filterType, setFilterType] = useState('all'); // 'all' | 'single' | 'ranking'
+export default function ResultsView({ history, setHistory, user, onNavigate, onSelectPrediction, onViewSavedResult }) {
+  const [mainFilter, setMainFilter] = useState('all'); // 'all' | 'predictions' | 'rankings' | 'comparisons'
+  const [rankingSubFilter, setRankingSubFilter] = useState('all'); // 'all' | 'drug_ranking' | 'cell_ranking'
+  const [comparisonSubFilter, setComparisonSubFilter] = useState('all'); // 'all' | 'drug_comparison' | 'cell_comparison'
   const [deletingId, setDeletingId] = useState(null);
 
-  const userRuns = (history || []).filter(r => !r.demo);
-  const filteredRuns = userRuns.filter(r => {
-    if (filterType === 'all') return true;
-    if (filterType === 'ranking') return r.type === 'ranking';
-    return r.type !== 'ranking';
-  });
+  const userRuns = useMemo(() => {
+    return (history || [])
+      .filter(r => !r.demo)
+      .slice()
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  }, [history]);
+
+  const predictionRuns = useMemo(
+    () => userRuns.filter(r => getAnalysisType(r) === 'prediction'),
+    [userRuns]
+  );
+  const rankingRuns = useMemo(
+    () => userRuns.filter(r => {
+      const t = getAnalysisType(r);
+      return t === 'drug_ranking' || t === 'cell_ranking';
+    }),
+    [userRuns]
+  );
+  const comparisonRuns = useMemo(
+    () => userRuns.filter(r => {
+      const t = getAnalysisType(r);
+      return t === 'drug_comparison' || t === 'cell_comparison';
+    }),
+    [userRuns]
+  );
+
+  const filteredRuns = useMemo(() => {
+    if (mainFilter === 'predictions') return predictionRuns;
+    if (mainFilter === 'rankings') {
+      return rankingSubFilter === 'all'
+        ? rankingRuns
+        : rankingRuns.filter(r => getAnalysisType(r) === rankingSubFilter);
+    }
+    if (mainFilter === 'comparisons') {
+      return comparisonSubFilter === 'all'
+        ? comparisonRuns
+        : comparisonRuns.filter(r => getAnalysisType(r) === comparisonSubFilter);
+    }
+    return userRuns;
+  }, [mainFilter, rankingSubFilter, comparisonSubFilter, userRuns, predictionRuns, rankingRuns, comparisonRuns]);
 
   const lastRun = userRuns[0];
-  const singleRuns = userRuns.filter(r => r.type !== 'ranking' && r.drug && r.mean != null);
+  const singleRuns = useMemo(
+    () => predictionRuns.filter(r => r.drug && r.mean != null),
+    [predictionRuns]
+  );
 
   // Compare different drugs scientifically using drug-specific Z-score (or threshold margin if Z-score unavailable)
   const getNormalizedSensitivityScore = (r) => {
@@ -43,29 +92,96 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
     ? (singleRuns.reduce((s, r) => s + (r.mean ?? 0), 0) / singleRuns.length).toFixed(3)
     : '—';
 
+  const getRecordSummary = (r) => {
+    const aType = getAnalysisType(r);
+    if (aType === 'drug_ranking') {
+      const target = r.ranking_meta?.target || r.cell || '—';
+      const count = r.ranking_meta?.items?.length || r.ranking_meta?.limit || 0;
+      const top = r.ranking_meta?.items?.[0];
+      const topName = top?.drug || top?.name || r.drug || '—';
+      const dir = r.ranking_meta?.direction === 'resistant' ? 'Resistant' : 'Sensitive';
+      return {
+        primary: target,
+        secondary: `Top ${count} drugs (${dir}) · #1: ${topName}`,
+        scoreLabel: top?.z_score != null ? `Z = ${top.z_score >= 0 ? '+' : ''}${Number(top.z_score).toFixed(2)}` : (r.mean != null ? r.mean.toFixed(3) : '—'),
+      };
+    }
+    if (aType === 'cell_ranking') {
+      const target = r.ranking_meta?.target || r.drug || '—';
+      const count = r.ranking_meta?.items?.length || r.ranking_meta?.limit || 0;
+      const top = r.ranking_meta?.items?.[0];
+      const topName = top?.cell || top?.name || r.cell || '—';
+      const dir = r.ranking_meta?.direction === 'resistant' ? 'Resistant' : 'Sensitive';
+      return {
+        primary: target,
+        secondary: `Top ${count} cell lines (${dir}) · #1: ${topName}`,
+        scoreLabel: r.mean != null ? `${r.mean.toFixed(3)} −log₁₀(IC₅₀)` : '—',
+      };
+    }
+    if (aType === 'drug_comparison') {
+      const target = r.comparison_meta?.target || r.cell || '—';
+      const count = r.comparison_meta?.items?.length || r.comparison_meta?.totalCount || r.selectedDrugs?.length || 0;
+      const names = (r.comparison_meta?.selectedItems || r.selectedDrugs || []).slice(0, 3).join(', ');
+      return {
+        primary: target,
+        secondary: `${count} drugs compared${names ? ` (${names}${count > 3 ? ', …' : ''})` : ''}`,
+        scoreLabel: r.mean != null ? `Top: ${r.mean.toFixed(3)}` : `${count} items`,
+      };
+    }
+    if (aType === 'cell_comparison') {
+      const target = r.comparison_meta?.target || r.drug || '—';
+      const count = r.comparison_meta?.items?.length || r.comparison_meta?.totalCount || r.selectedCells?.length || 0;
+      const names = (r.comparison_meta?.selectedItems || r.selectedCells || []).slice(0, 3).join(', ');
+      return {
+        primary: target,
+        secondary: `${count} cell lines compared${names ? ` (${names}${count > 3 ? ', …' : ''})` : ''}`,
+        scoreLabel: r.mean != null ? `Top: ${r.mean.toFixed(3)}` : `${count} items`,
+      };
+    }
+    return {
+      primary: r.drug || '—',
+      secondary: `${r.cell || '—'}${r.meta?.tissue ? ` · ${r.meta.tissue}` : ''}`,
+      scoreLabel: r.mean != null ? r.mean.toFixed(3) : '—',
+    };
+  };
+
   const handleCSV = () => {
     if (!filteredRuns.length) return;
     downloadCSV(
       `OncoPath_History_${user?.name ? user.name.replace(/\s+/g, '_') : 'User'}.csv`,
-      ['Timestamp', 'Type', 'Drug / Target', 'Cell / Model', 'Tissue', 'Predicted -log10(IC50)', 'Est. IC50 (uM)', 'Approx. 95% Uncertainty Interval', 'Sensitivity Classification', 'MC Prediction Stability'],
-      filteredRuns.map(r => [
-        new Date(r.timestamp).toISOString(),
-        r.type === 'ranking' ? 'Ranking Batch' : 'Single Prediction',
-        r.drug || r.ranking_meta?.target || '',
-        r.cell || (r.ranking_meta?.mode === 'drugs' ? r.ranking_meta.target : ''),
-        r.meta?.tissue ?? '',
-        r.mean != null ? r.mean.toFixed(4) : '',
-        r.mean != null ? formatMicroMolar(r.mean) : (r.estimated_ic50_um != null ? r.estimated_ic50_um.toFixed(4) : ''),
-        r.lower_ci != null ? `[${r.lower_ci.toFixed(2)},${r.upper_ci?.toFixed(2)}]` : 'N/A',
-        r.sensitivity_label || '',
-        r.type === 'ranking' ? 'N/A' : getUncertaintyInfo(r).label,
-      ]),
+      ['Timestamp', 'Analysis Type', 'Target / Drug', 'Selection / Cell Line', 'Details', 'Primary Score / -log10(IC50)', 'Est. IC50 (uM)', 'Approx. 95% Uncertainty Interval', 'Sensitivity Classification', 'MC Prediction Stability'],
+      filteredRuns.map(r => {
+        const aType = getAnalysisType(r);
+        const summary = getRecordSummary(r);
+        const isPred = aType === 'prediction';
+        return [
+          new Date(r.timestamp).toISOString(),
+          getAnalysisTypeLabel(aType),
+          summary.primary,
+          isPred ? (r.cell || '') : (r.selectedDrugs?.join('; ') || r.selectedCells?.join('; ') || ''),
+          summary.secondary,
+          r.mean != null ? r.mean.toFixed(4) : summary.scoreLabel,
+          isPred && r.mean != null ? formatMicroMolar(r.mean) : (r.estimated_ic50_um != null ? r.estimated_ic50_um.toFixed(4) : 'N/A'),
+          r.lower_ci != null ? `[${r.lower_ci.toFixed(2)},${r.upper_ci?.toFixed(2)}]` : 'N/A',
+          r.sensitivity_label || '',
+          r.std != null || r.uncertainty_level ? getUncertaintyInfo(r).label : 'N/A',
+        ];
+      }),
     );
+  };
+
+  const handleViewRecord = (r) => {
+    if (onViewSavedResult) {
+      onViewSavedResult(r);
+    } else if (r.drug && r.cell && onSelectPrediction) {
+      onSelectPrediction(r.drug, r.cell);
+    }
   };
 
   const handleDeleteItem = async (e, id) => {
     e.stopPropagation();
     if (!id) return;
+    if (!window.confirm('Are you sure you want to delete this saved history record? This action cannot be undone.')) return;
     setDeletingId(id);
     try {
       await api.deleteHistoryItem(id);
@@ -78,12 +194,14 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
   };
 
   const handleClearAll = () => {
-    if (!window.confirm('Are you sure you want to clear your prediction history? This action cannot be undone.')) return;
+    if (!window.confirm('Are you sure you want to clear your entire history? This action cannot be undone.')) return;
     clearHistory(user?.id);
     setHistory([]);
   };
 
-  const latestUnc = lastRun && lastRun.type !== 'ranking' ? getUncertaintyInfo(lastRun) : null;
+  const latestUnc = lastRun && getAnalysisType(lastRun) === 'prediction' ? getUncertaintyInfo(lastRun) : null;
+  const lastRunType = lastRun ? getAnalysisType(lastRun) : 'prediction';
+  const lastRunSummary = lastRun ? getRecordSummary(lastRun) : null;
 
   return (
     <section className="section active">
@@ -91,7 +209,7 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
         <div>
           <h2>Personalized Prediction History</h2>
           <p>
-            {user?.name ? `Research logs and drug sensitivity prediction records for ${user.name}` : 'Summary of your OncoPath prediction history and drug sensitivity prediction analytics.'}
+            {user?.name ? `Research logs and saved analyses for ${user.name}` : 'Summary of your OncoPath saved predictions, rankings, and comparisons.'}
           </p>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
@@ -107,12 +225,12 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
             <strong>{userRuns.length}</strong>
           </div>
           <div className="metric">
-            <small>Unique Drugs Tested</small>
-            <strong>{new Set(userRuns.filter(r => r.drug).map(r => r.drug)).size}</strong>
+            <small>Single Predictions</small>
+            <strong>{predictionRuns.length}</strong>
           </div>
           <div className="metric">
-            <small>Unique Cell Lines</small>
-            <strong>{new Set(userRuns.filter(r => r.cell).map(r => r.cell)).size}</strong>
+            <small>Rankings &amp; Comparisons</small>
+            <strong>{rankingRuns.length + comparisonRuns.length}</strong>
           </div>
           <div className="metric">
             <small>Mean −log₁₀(IC₅₀)</small>
@@ -166,9 +284,13 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
               )}
             </div>
             <div className="metric">
-              <small>Latest Prediction</small>
-              <strong style={{ color: 'var(--cyan)' }}>{lastRun ? (lastRun.mean != null ? lastRun.mean.toFixed(3) : lastRun.drug) : '—'}</strong>
-              <small style={{ color: 'var(--muted)' }}>{lastRun?.cell || 'Ranking result'}</small>
+              <small>Latest Analysis</small>
+              <strong style={{ color: 'var(--cyan)', fontSize: 15 }}>
+                {lastRun ? getAnalysisTypeLabel(lastRunType) : '—'}
+              </strong>
+              <small style={{ color: 'var(--muted)' }}>
+                {lastRunSummary ? `${lastRunSummary.primary} · ${lastRunSummary.scoreLabel}` : '—'}
+              </small>
             </div>
             <div className="metric">
               <small>Latest Classification</small>
@@ -186,26 +308,58 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
         <div className="panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <h3 style={{ margin: 0 }}>Prediction Records</h3>
-              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              <h3 style={{ margin: 0 }}>Saved Analyses</h3>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 <button
-                  className={`pill ${filterType === 'all' ? 'active' : ''}`}
-                  onClick={() => setFilterType('all')}
+                  className={`pill ${mainFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setMainFilter('all')}
                 >
-                  All ({userRuns.length})
+                  All Results ({userRuns.length})
                 </button>
                 <button
-                  className={`pill ${filterType === 'single' ? 'active' : ''}`}
-                  onClick={() => setFilterType('single')}
+                  className={`pill ${mainFilter === 'predictions' ? 'active' : ''}`}
+                  onClick={() => setMainFilter('predictions')}
                 >
-                  Single ({singleRuns.length})
+                  Predictions ({predictionRuns.length})
                 </button>
                 <button
-                  className={`pill ${filterType === 'ranking' ? 'active' : ''}`}
-                  onClick={() => setFilterType('ranking')}
+                  className={`pill ${mainFilter === 'rankings' ? 'active' : ''}`}
+                  onClick={() => setMainFilter('rankings')}
                 >
-                  Rankings ({userRuns.length - singleRuns.length})
+                  Rankings ({rankingRuns.length})
                 </button>
+                {mainFilter === 'rankings' && (
+                  <select
+                    aria-label="Ranking subfilter"
+                    className="ctrl-select"
+                    value={rankingSubFilter}
+                    onChange={(e) => setRankingSubFilter(e.target.value)}
+                    style={{ width: 'auto', minWidth: 165, padding: '5px 10px', fontSize: 12 }}
+                  >
+                    <option value="all">All Rankings</option>
+                    <option value="drug_ranking">Drug Ranking</option>
+                    <option value="cell_ranking">Cell Line Ranking</option>
+                  </select>
+                )}
+                <button
+                  className={`pill ${mainFilter === 'comparisons' ? 'active' : ''}`}
+                  onClick={() => setMainFilter('comparisons')}
+                >
+                  Comparisons ({comparisonRuns.length})
+                </button>
+                {mainFilter === 'comparisons' && (
+                  <select
+                    aria-label="Comparison subfilter"
+                    className="ctrl-select"
+                    value={comparisonSubFilter}
+                    onChange={(e) => setComparisonSubFilter(e.target.value)}
+                    style={{ width: 'auto', minWidth: 175, padding: '5px 10px', fontSize: 12 }}
+                  >
+                    <option value="all">All Comparisons</option>
+                    <option value="drug_comparison">Compare Drugs</option>
+                    <option value="cell_comparison">Compare Cell Lines</option>
+                  </select>
+                )}
               </div>
             </div>
 
@@ -221,9 +375,9 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
 
           {filteredRuns.length === 0 ? (
             <p className="hint">
-              No prediction records match this filter.{' '}
-              <span style={{ color: 'var(--cyan)', cursor: 'pointer' }} onClick={() => onNavigate('prediction')}>
-                Run a new sensitivity analysis →
+              No saved analyses match this filter.{' '}
+              <span style={{ color: 'var(--cyan)', cursor: 'pointer' }} onClick={() => onNavigate(mainFilter === 'rankings' ? 'ranking' : mainFilter === 'comparisons' ? 'compare' : 'prediction')}>
+                Run a new analysis →
               </span>
             </p>
           ) : (
@@ -231,7 +385,7 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                 <thead>
                   <tr style={{ borderBottom: '1px solid var(--line)', color: 'var(--muted)', fontSize: 11 }}>
-                    {['Timestamp', 'Type', 'Drug / Target', 'Cell Line / Model', 'Tissue', 'Predicted −log₁₀(IC₅₀)', 'Approx. 95% Uncertainty', 'Sensitivity', 'MC Prediction Stability', 'Actions'].map(h => (
+                    {['Timestamp', 'Type', 'Target / Compound', 'Details', 'Key Score', 'Approx. 95% Uncertainty', 'Sensitivity', 'MC Prediction Stability', 'Actions'].map(h => (
                       <th
                         key={h}
                         title={h === 'MC Prediction Stability' ? 'Consistency of repeated 30-pass Monte Carlo Dropout stochastic predictions (Stable: σ < 0.150, Moderately Stable: 0.150–0.205, Variable: σ ≥ 0.205).' : undefined}
@@ -244,41 +398,35 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
                 </thead>
                 <tbody>
                   {filteredRuns.map((r, i) => {
+                    const aType = getAnalysisType(r);
+                    const summary = getRecordSummary(r);
                     const z = r.sensitivity_label;
-                    const isRanking = r.type === 'ranking';
-                    const unc = !isRanking ? getUncertaintyInfo(r) : null;
+                    const unc = (r.std != null || r.uncertainty_level || r.uncertainty_label) ? getUncertaintyInfo(r) : null;
                     return (
                       <tr
                         key={r._id || i}
-                        style={{ borderBottom: '1px solid var(--line)', cursor: onSelectPrediction && r.drug && r.cell ? 'pointer' : 'default' }}
-                        onClick={() => {
-                          if (r.drug && r.cell && onSelectPrediction) {
-                            onSelectPrediction(r.drug, r.cell);
-                          }
-                        }}
-                        title={r.drug && r.cell ? 'Click to inspect / revisit in Prediction view' : ''}
+                        style={{ borderBottom: '1px solid var(--line)', cursor: 'pointer' }}
+                        onClick={() => handleViewRecord(r)}
+                        title="Click to view complete saved results"
                       >
                         <td style={{ padding: '8px 8px', color: 'var(--muted)', fontSize: 11, whiteSpace: 'nowrap' }}>
                           {new Date(r.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
                         </td>
-                        <td style={{ padding: '8px 8px' }}>
+                        <td style={{ padding: '8px 8px', whiteSpace: 'nowrap' }}>
                           <span className="pill" style={{ fontSize: 10, padding: '3px 8px', cursor: 'default' }}>
-                            {isRanking ? '🏆 Ranking' : '💊 Single'}
+                            {getAnalysisTypeLabel(aType)}
                           </span>
                         </td>
                         <td style={{ padding: '8px 8px', fontWeight: 700 }}>
-                          {r.drug || r.ranking_meta?.target || '—'}
-                        </td>
-                        <td style={{ padding: '8px 8px', color: 'var(--muted)' }}>
-                          {r.cell || (r.ranking_meta?.mode === 'drugs' ? r.ranking_meta.target : '—')}
-                        </td>
-                        <td style={{ padding: '8px 8px', fontSize: 11 }}>
-                          {r.meta?.tissue || (isRanking ? `${r.ranking_meta?.limit || 10} candidates` : '—')}
-                        </td>
-                        <td style={{ padding: '8px 8px', fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>
-                          {r.mean != null ? r.mean.toFixed(3) : '—'}
+                          {summary.primary}
                         </td>
                         <td style={{ padding: '8px 8px', color: 'var(--muted)', fontSize: 11 }}>
+                          {summary.secondary}
+                        </td>
+                        <td style={{ padding: '8px 8px', fontVariantNumeric: 'tabular-nums', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                          {summary.scoreLabel}
+                        </td>
+                        <td style={{ padding: '8px 8px', color: 'var(--muted)', fontSize: 11, whiteSpace: 'nowrap' }}>
                           {r.lower_ci != null && r.upper_ci != null ? `[${r.lower_ci.toFixed(2)}, ${r.upper_ci.toFixed(2)}]` : '—'}
                         </td>
                         <td style={{ padding: '8px 8px' }}>
@@ -293,25 +441,31 @@ export default function ResultsView({ history, setHistory, user, onNavigate, onS
                         </td>
                         <td style={{ padding: '8px 8px', whiteSpace: 'nowrap' }} onClick={(e) => e.stopPropagation()}>
                           <div style={{ display: 'flex', gap: '6px' }}>
-                            {r.drug && r.cell && (
-                              <button
-                                className="btn alt small"
-                                style={{ padding: '3px 8px', fontSize: 10 }}
-                                onClick={() => onSelectPrediction(r.drug, r.cell)}
-                                title="Revisit prediction analysis"
-                              >
-                                Revisit ↗
-                              </button>
-                            )}
+                            <button
+                              className="btn alt small"
+                              style={{ padding: '3px 8px', fontSize: 10 }}
+                              onClick={() => handleViewRecord(r)}
+                              title="View saved results without recalculating"
+                            >
+                              View Results
+                            </button>
+                            <button
+                              className="btn alt small"
+                              style={{ padding: '3px 8px', fontSize: 10 }}
+                              onClick={() => exportHistoryRecordCSV(r)}
+                              title="Download saved report (CSV)"
+                            >
+                              Download
+                            </button>
                             {r._id && (
                               <button
                                 className="btn alt small"
-                                style={{ padding: '3px 6px', fontSize: 10, color: 'var(--red)', borderColor: 'rgba(255, 93, 115, 0.3)' }}
+                                style={{ padding: '3px 8px', fontSize: 10, color: 'var(--red)', borderColor: 'rgba(255, 93, 115, 0.3)' }}
                                 onClick={(e) => handleDeleteItem(e, r._id)}
                                 disabled={deletingId === r._id}
-                                title="Delete this record"
+                                title="Delete this saved record"
                               >
-                                {deletingId === r._id ? '…' : '🗑'}
+                                {deletingId === r._id ? '…' : 'Delete'}
                               </button>
                             )}
                           </div>

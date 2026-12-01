@@ -2,8 +2,11 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import Select from '../components/OptimizedSelect';
 import {
   api,
+  appendHistory,
   checkThresholdOverlap,
-  downloadCSV,
+  createClientRequestId,
+  exportComparisonCSV,
+  getAnalysisType,
   getUncertaintyInfo,
   responseToIC50,
 } from '../utils/api';
@@ -11,7 +14,7 @@ import {
 const BATCH_SIZE = 25;
 const PAGE_SIZE = 20;
 
-export default function CompareView({ drugs: initialDrugs, cells: initialCells, initialMode = 'drugs' }) {
+export default function CompareView({ drugs: initialDrugs, cells: initialCells, initialMode = 'drugs', setHistory, viewedRecord }) {
   const [mode,              setMode]              = useState(initialMode);  // 'drugs' | 'cells'
   const [drugList,          setDrugList]          = useState(initialDrugs || []);
   const [cellList,          setCellList]          = useState(initialCells || []);
@@ -29,12 +32,64 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
   const [error,             setError]             = useState('');
   const [results,           setResults]           = useState(null);
   const [page,              setPage]              = useState(1);
+  const [viewingSavedAt,    setViewingSavedAt]    = useState(null);
   const submittingRef = useRef(false);
 
-  // Sync mode if initialMode prop updates
+  // Sync mode if initialMode prop updates (only when not opening a saved record)
   useEffect(() => {
-    if (initialMode) setMode(initialMode);
-  }, [initialMode]);
+    if (initialMode && !viewedRecord?.record) setMode(initialMode);
+  }, [initialMode, viewedRecord]);
+
+  // Restore saved drug_comparison or cell_comparison record without recalculating
+  useEffect(() => {
+    const rec = viewedRecord?.record;
+    const aType = getAnalysisType(rec);
+    if (!rec || (aType !== 'drug_comparison' && aType !== 'cell_comparison')) return;
+    const meta = rec.comparison_meta || {};
+    const restoredMode = meta.mode || (aType === 'cell_comparison' ? 'cells' : 'drugs');
+    const savedRows = Array.isArray(meta.items) ? meta.items : [];
+    setMode(restoredMode);
+    if (restoredMode === 'drugs') {
+      const targetId = meta.target || rec.cell;
+      const cellObj = (cellList || []).find(c => c.id === targetId);
+      setSelCell(targetId ? {
+        value: targetId,
+        label: meta.targetLabel || (cellObj
+          ? `${cellObj.id} — ${cellObj.model_name && cellObj.model_name !== cellObj.id ? cellObj.model_name + ' · ' : ''}${cellObj.tissue || 'Cancer'}`
+          : targetId),
+      } : null);
+      const drugNames = Array.isArray(meta.selectedItems) && meta.selectedItems.length
+        ? meta.selectedItems
+        : savedRows.map(r => r.drug).filter(Boolean);
+      setSelDrugs(drugNames.map(d => ({ value: d, label: d })));
+      setValidDrugs(drugNames);
+      setSelDrug(null);
+      setSelCells([]);
+    } else {
+      const targetDrug = meta.target || rec.drug;
+      setSelDrug(targetDrug ? { value: targetDrug, label: targetDrug } : null);
+      const cellIds = Array.isArray(meta.selectedItems) && meta.selectedItems.length
+        ? meta.selectedItems
+        : savedRows.map(r => r.cell).filter(Boolean);
+      setSelCells(cellIds.map(id => {
+        const cObj = (cellList || []).find(c => c.id === id);
+        return {
+          value: id,
+          label: cObj
+            ? `${cObj.id} — ${cObj.model_name && cObj.model_name !== cObj.id ? cObj.model_name + ' · ' : ''}${cObj.tissue || 'Cancer'}`
+            : id,
+        };
+      }));
+      setValidCells(cellIds);
+      setSelCell(null);
+      setSelDrugs([]);
+    }
+    setResults(savedRows);
+    setPartialWarning(meta.partialWarning || '');
+    setPage(1);
+    setViewingSavedAt(rec.timestamp || Date.now());
+    setError('');
+  }, [viewedRecord, cellList]);
 
   // Load drugs & cells if not provided via props
   useEffect(() => {
@@ -213,10 +268,12 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
     }
 
     submittingRef.current = true;
+    const requestId = createClientRequestId();
     setLoading(true);
     setError('');
     setPartialWarning('');
     setResults(null);
+    setViewingSavedAt(null);
     setPage(1);
 
     const items = mode === 'drugs' ? selDrugs.map(d => d.value) : selCells.map(c => c.value);
@@ -261,10 +318,47 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
       } else {
         allRows.sort((a, b) => (b.mean ?? -99) - (a.mean ?? -99));
         setResults(allRows);
+        let warningMsg = '';
         if (failedItems.length > 0) {
-          setPartialWarning(
-            `${failedItems.length} of ${items.length} comparison items failed or timed out (${lastErrMsg || 'request error'}); displaying ${allRows.length} completed results.`
-          );
+          warningMsg = `${failedItems.length} of ${items.length} comparison items failed or timed out (${lastErrMsg || 'request error'}); displaying ${allRows.length} completed results.`;
+          setPartialWarning(warningMsg);
+        }
+
+        // Automatically persist completed comparison in MongoDB & local history state
+        const topRow = allRows[0];
+        const compEntry = {
+          type: 'comparison',
+          analysisType: mode === 'drugs' ? 'drug_comparison' : 'cell_comparison',
+          clientRequestId: requestId,
+          drug: mode === 'cells' ? selDrug.value : (topRow?.drug || null),
+          cell: mode === 'drugs' ? selCell.value : (topRow?.cell || null),
+          selectedDrugs: mode === 'drugs' ? items : [selDrug.value],
+          selectedCells: mode === 'cells' ? items : [selCell.value],
+          mean: topRow?.mean ?? null,
+          std: topRow?.std ?? null,
+          lower_ci: topRow?.lower_ci ?? null,
+          upper_ci: topRow?.upper_ci ?? null,
+          sensitivity_label: topRow?.sensitivity_label ?? null,
+          uncertainty_level: topRow?.uncertainty_level ?? null,
+          uncertainty_label: topRow?.uncertainty_label ?? null,
+          comparison_meta: {
+            mode,
+            target: mode === 'drugs' ? selCell.value : selDrug.value,
+            targetLabel: mode === 'drugs' ? (selCell?.label || selCell?.value) : selDrug?.value,
+            selectedItems: items,
+            totalCount: allRows.length,
+            partialWarning: warningMsg,
+            items: allRows,
+          },
+          timestamp: Date.now(),
+        };
+        try {
+          const savedRes = await api.saveHistoryToDb(compEntry);
+          if (setHistory) {
+            setHistory(prev => appendHistory(prev, { ...compEntry, _id: savedRes?.id }));
+          }
+        } catch (saveErr) {
+          console.warn('Could not persist comparison to MongoDB:', saveErr?.message);
         }
       }
     } catch (e) {
@@ -278,48 +372,7 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
 
   const handleCSV = () => {
     if (!results) return;
-    if (mode === 'drugs') {
-      downloadCSV(
-        `OncoPath_Compare_Drugs_${selCell?.value}.csv`,
-        ['Drug', 'Predicted -log10(IC50) (MC Mean)', 'Est. IC50', 'MC Std Dev', 'Approx. 95% Uncertainty Interval', 'Actual GDSC -log10(IC50)', 'Sensitivity Classification', 'MC Prediction Stability', 'Threshold Boundary Note'],
-        results.map(r => {
-          const unc = getUncertaintyInfo(r);
-          const overlap = checkThresholdOverlap(r.lower_ci, r.upper_ci, r.thresholds);
-          return [
-            r.drug,
-            r.mean?.toFixed(4),
-            responseToIC50(r.mean),
-            r.std?.toFixed(4) ?? 'N/A',
-            r.lower_ci != null ? `[${r.lower_ci.toFixed(3)}, ${r.upper_ci?.toFixed(3)}]` : 'N/A',
-            r.actual_ic50?.toFixed(4) ?? 'N/A',
-            r.sensitivity_label,
-            unc.label,
-            overlap.overlaps ? overlap.crossedCutoffs.join(', ') : 'Clear margin',
-          ];
-        }),
-      );
-    } else {
-      downloadCSV(
-        `OncoPath_Compare_Cells_${selDrug?.value}.csv`,
-        ['Cell Line', 'Tissue', 'Predicted -log10(IC50) (MC Mean)', 'Est. IC50', 'MC Std Dev', 'Approx. 95% Uncertainty Interval', 'Actual GDSC -log10(IC50)', 'Sensitivity Classification', 'MC Prediction Stability', 'Threshold Boundary Note'],
-        results.map(r => {
-          const unc = getUncertaintyInfo(r);
-          const overlap = checkThresholdOverlap(r.lower_ci, r.upper_ci, r.thresholds);
-          return [
-            r.cell,
-            r.tissue,
-            r.mean?.toFixed(4),
-            responseToIC50(r.mean),
-            r.std?.toFixed(4) ?? 'N/A',
-            r.lower_ci != null ? `[${r.lower_ci.toFixed(3)}, ${r.upper_ci?.toFixed(3)}]` : 'N/A',
-            r.actual_ic50?.toFixed(4) ?? 'N/A',
-            r.sensitivity_label,
-            unc.label,
-            overlap.overlaps ? overlap.crossedCutoffs.join(', ') : 'Clear margin',
-          ];
-        }),
-      );
-    }
+    exportComparisonCSV(mode, mode === 'drugs' ? selCell?.value : selDrug?.value, results);
   };
 
   const validMeans = results ? results.filter(r => r.mean != null).map(r => r.mean) : [];
@@ -348,14 +401,14 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
             <button
               className={`btn ${mode === 'drugs' ? '' : 'alt'}`}
               disabled={loading}
-              onClick={() => { setMode('drugs'); setResults(null); setError(''); setPartialWarning(''); setPage(1); }}
+              onClick={() => { setMode('drugs'); setResults(null); setError(''); setPartialWarning(''); setViewingSavedAt(null); setPage(1); }}
             >
               ⚖️ Compare Drugs
             </button>
             <button
               className={`btn ${mode === 'cells' ? '' : 'alt'}`}
               disabled={loading}
-              onClick={() => { setMode('cells'); setResults(null); setError(''); setPartialWarning(''); setPage(1); }}
+              onClick={() => { setMode('cells'); setResults(null); setError(''); setPartialWarning(''); setViewingSavedAt(null); setPage(1); }}
             >
               🧬 Compare Cell Lines
             </button>
@@ -509,6 +562,11 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
               </span>
             )}
           </div>
+          {viewingSavedAt && (
+            <div className="notice" style={{ marginTop: 10, fontSize: 12 }}>
+              Viewing saved comparison from {new Date(viewingSavedAt).toLocaleString()}. Displayed without recalculating.
+            </div>
+          )}
         </div>
 
         {results && (

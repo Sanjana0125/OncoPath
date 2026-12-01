@@ -48,7 +48,7 @@ describe('OncoPath App, Views, and Scientific Utilities', () => {
   test('CommandCenterView safely renders even when history contains a ranking batch', () => {
     const historyWithRanking = [{ _id: 'r1', type: 'ranking', drug: 'Bortezomib', sensitivity_label: 'Sensitive', timestamp: Date.now() }];
     render(<CommandCenterView history={historyWithRanking} stats={{ drugs: 144, cells: 319, pairs: 37732, python_online: true, mongodb_connected: true }} onNavigate={() => { }} onClearHistory={() => { }} onSelectPrediction={() => { }} user={mockUser} />);
-    expect(screen.getByText(/Prediction Engine Online/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Prediction Engine Online/i).length).toBeGreaterThanOrEqual(1);
   });
 
   test('PredictionView, RankingView, CompareView, ExplorerView render cleanly', () => {
@@ -87,6 +87,190 @@ describe('OncoPath App, Views, and Scientific Utilities', () => {
     expect(screen.getByText(/No resistant predictions yet/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Stable/i).length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/MC Prediction Stability/i)).toBeInTheDocument();
+  });
+
+  test('ResultsView supports all 5 analysis types, 4 main filters, ranking/comparison dropdown subfilters, View Results, Download, and Delete confirmation', () => {
+    const sampleHistory = [
+      {
+        _id: 'h_pred',
+        type: 'single',
+        analysisType: 'prediction',
+        drug: 'Bortezomib',
+        cell: 'SIDM00302',
+        mean: 2.15,
+        std: 0.11,
+        lower_ci: 1.93,
+        upper_ci: 2.37,
+        sensitivity_label: 'Sensitive',
+        uncertainty_level: 'low',
+        uncertainty_label: 'Stable',
+        timestamp: 5000,
+      },
+      {
+        _id: 'h_drank',
+        type: 'ranking',
+        analysisType: 'drug_ranking',
+        cell: 'SIDM00302',
+        drug: 'Bortezomib',
+        mean: 2.15,
+        sensitivity_label: 'Sensitive',
+        ranking_meta: { mode: 'drugs', target: 'SIDM00302', direction: 'sensitive', limit: 10, items: [{ drug: 'Bortezomib', ic50: 2.15, z_score: 1.8, sensitivity_label: 'Sensitive' }] },
+        timestamp: 4000,
+      },
+      {
+        _id: 'h_crank',
+        type: 'ranking',
+        analysisType: 'cell_ranking',
+        drug: 'AZ6102',
+        cell: 'SIDM00302',
+        mean: 0.52,
+        sensitivity_label: 'Intermediate',
+        ranking_meta: { mode: 'cells', target: 'AZ6102', direction: 'sensitive', limit: 5, items: [{ cell: 'SIDM00302', ic50: 0.52, sensitivity_label: 'Intermediate' }] },
+        timestamp: 3000,
+      },
+      {
+        _id: 'h_dcmp',
+        type: 'comparison',
+        analysisType: 'drug_comparison',
+        cell: 'SIDM00302',
+        drug: 'Bortezomib',
+        mean: 2.15,
+        sensitivity_label: 'Sensitive',
+        uncertainty_level: 'low',
+        uncertainty_label: 'Stable',
+        comparison_meta: { mode: 'drugs', target: 'SIDM00302', selectedItems: ['Bortezomib', 'AZ6102'], items: [{ drug: 'Bortezomib', mean: 2.15, std: 0.11, sensitivity_label: 'Sensitive' }, { drug: 'AZ6102', mean: -0.4, std: 0.14, sensitivity_label: 'Intermediate' }] },
+        timestamp: 2000,
+      },
+      {
+        _id: 'h_ccmp',
+        type: 'comparison',
+        analysisType: 'cell_comparison',
+        drug: 'AZ6102',
+        cell: 'SIDM00302',
+        mean: 0.52,
+        sensitivity_label: 'Intermediate',
+        uncertainty_level: 'moderate',
+        uncertainty_label: 'Moderately Stable',
+        comparison_meta: { mode: 'cells', target: 'AZ6102', selectedItems: ['SIDM00302', 'SIDM00001'], items: [{ cell: 'SIDM00302', tissue: 'Lung', mean: 0.52, std: 0.17, sensitivity_label: 'Intermediate' }] },
+        timestamp: 1000,
+      },
+    ];
+
+    const onViewSavedResult = jest.fn();
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(false);
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = jest.fn(() => 'blob:mock');
+    URL.revokeObjectURL = jest.fn();
+
+    render(
+      <ResultsView
+        history={sampleHistory}
+        setHistory={() => { }}
+        user={mockUser}
+        onNavigate={() => { }}
+        onViewSavedResult={onViewSavedResult}
+      />
+    );
+
+    // 4 main filters
+    expect(screen.getByRole('button', { name: /All Results \(5\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Predictions \(1\)/i })).toBeInTheDocument();
+    const rankingsBtn = screen.getByRole('button', { name: /Rankings \(2\)/i });
+    const comparisonsBtn = screen.getByRole('button', { name: /Comparisons \(2\)/i });
+
+    // Dropdown subfilters appear only when Rankings or Comparisons are selected
+    expect(screen.queryByLabelText(/Ranking subfilter/i)).toBeNull();
+    expect(screen.queryByLabelText(/Comparison subfilter/i)).toBeNull();
+
+    fireEvent.click(rankingsBtn);
+    const rankSub = screen.getByLabelText(/Ranking subfilter/i);
+    expect(rankSub).toBeInTheDocument();
+    fireEvent.change(rankSub, { target: { value: 'cell_ranking' } });
+    expect(screen.queryByText(/#1: Bortezomib/i)).toBeNull();
+    expect(screen.getByText(/#1: SIDM00302/i)).toBeInTheDocument();
+
+    fireEvent.click(comparisonsBtn);
+    const cmpSub = screen.getByLabelText(/Comparison subfilter/i);
+    expect(cmpSub).toBeInTheDocument();
+    fireEvent.change(cmpSub, { target: { value: 'drug_comparison' } });
+    expect(screen.getByText(/2 drugs compared/i)).toBeInTheDocument();
+    expect(screen.queryByText(/cell lines compared/i)).toBeNull();
+
+    // Row actions: View Results, Download, Delete (with confirmation)
+    const viewBtn = screen.getByRole('button', { name: /View Results/i });
+    const downloadBtn = screen.getByRole('button', { name: /Download/i });
+    const deleteBtn = screen.getByRole('button', { name: /Delete/i });
+
+    fireEvent.click(viewBtn);
+    expect(onViewSavedResult).toHaveBeenCalledWith(expect.objectContaining({ _id: 'h_dcmp' }));
+
+    fireEvent.click(downloadBtn);
+    expect(URL.createObjectURL).toHaveBeenCalled();
+
+    fireEvent.click(deleteBtn);
+    expect(confirmSpy).toHaveBeenCalled();
+
+    confirmSpy.mockRestore();
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  });
+
+  test('PredictionView, RankingView, and CompareView restore saved records directly without recalculating', () => {
+    const savedPred = {
+      _id: 'sp1',
+      analysisType: 'prediction',
+      drug: 'Bortezomib',
+      cell: 'SIDM00302',
+      mean: 2.15,
+      std: 0.11,
+      lower_ci: 1.93,
+      upper_ci: 2.37,
+      sensitivity_label: 'Sensitive',
+      uncertainty_level: 'low',
+      uncertainty_label: 'Stable',
+      thresholds: { q25: 0.5, q75: 1.5 },
+      timestamp: 5000,
+    };
+    const { unmount: unmountPred } = render(
+      <PredictionView drugs={mockDrugs} cells={mockCells} history={[savedPred]} setHistory={() => { }} viewedRecord={{ record: savedPred, _ts: 1 }} user={mockUser} />
+    );
+    expect(screen.getByText(/Displayed without recalculating/i)).toBeInTheDocument();
+    expect(screen.getAllByText('2.150').length).toBeGreaterThanOrEqual(1);
+    unmountPred();
+
+    const savedRank = {
+      _id: 'sr1',
+      analysisType: 'cell_ranking',
+      drug: 'AZ6102',
+      ranking_meta: { mode: 'cells', target: 'AZ6102', direction: 'sensitive', limit: 5, items: [{ cell: 'SIDM00302', tissue: 'Lung', ic50: 0.52, sensitivity_label: 'Intermediate' }] },
+      timestamp: 4000,
+    };
+    const { unmount: unmountRank } = render(
+      <RankingView drugs={mockDrugs} cells={mockCells} onSelectPrediction={() => { }} viewedRecord={{ record: savedRank, _ts: 2 }} user={mockUser} setHistory={() => { }} />
+    );
+    expect(screen.getByText(/Viewing saved ranking/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/0\.520/).length).toBeGreaterThanOrEqual(1);
+    unmountRank();
+
+    const savedCmp = {
+      _id: 'sc1',
+      analysisType: 'drug_comparison',
+      cell: 'SIDM00302',
+      comparison_meta: {
+        mode: 'drugs',
+        target: 'SIDM00302',
+        selectedItems: ['Bortezomib', 'AZ6102'],
+        items: [
+          { drug: 'Bortezomib', mean: 2.15, std: 0.11, lower_ci: 1.93, upper_ci: 2.37, sensitivity_label: 'Sensitive', uncertainty_level: 'low', uncertainty_label: 'Stable' },
+          { drug: 'AZ6102', mean: -0.4, std: 0.14, lower_ci: -0.67, upper_ci: -0.13, sensitivity_label: 'Intermediate', uncertainty_level: 'low', uncertainty_label: 'Stable' },
+        ],
+      },
+      timestamp: 3000,
+    };
+    render(<CompareView drugs={mockDrugs} cells={mockCells} viewedRecord={{ record: savedCmp, _ts: 3 }} />);
+    expect(screen.getByText(/Viewing saved comparison/i)).toBeInTheDocument();
+    expect(screen.getAllByText('2.150').length).toBeGreaterThanOrEqual(1);
   });
 
   test('ShapChart reconciles all 1,031 features in waterfall view', () => {

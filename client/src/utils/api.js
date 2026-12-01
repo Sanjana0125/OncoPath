@@ -3,7 +3,7 @@
  * OncoPath precision oncology client API & data utilities
  */
 
-const BASE = (process.env.REACT_APP_API_URL || 'http://localhost:5000/api').replace(/\/+$/, '');
+const BASE = (process.env.REACT_APP_API_URL || '/api').replace(/\/+$/, '');
 const AUTH_TOKEN_KEY = 'oncopath_auth_token';
 const AUTH_USER_KEY = 'oncopath_auth_user';
 
@@ -121,6 +121,8 @@ export const api = {
   // Personalized Prediction History
   getHistory: () => apiFetch(`${BASE}/history`),
   saveHistoryToDb: (entry) => apiFetch(`${BASE}/history`, { method: 'POST', body: JSON.stringify(entry) }),
+  savePredictionShap: (id, shap) =>
+    apiFetch(`${BASE}/history/${encodeURIComponent(id)}/shap`, { method: 'PATCH', body: JSON.stringify({ shap }) }),
   clearHistoryDb: () => apiFetch(`${BASE}/history`, { method: 'DELETE' }),
   deleteHistoryItem: (id) => apiFetch(`${BASE}/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
@@ -280,4 +282,235 @@ export function zoneOf(label) {
   if (label === 'Sensitive') return 'var(--green)';
   if (label === 'Resistant') return 'var(--red)';
   return 'var(--yellow)';
+}
+
+/**
+ * Normalize history record into one of the five canonical analysis types:
+ * 'prediction' | 'drug_ranking' | 'cell_ranking' | 'drug_comparison' | 'cell_comparison'
+ */
+export function getAnalysisType(record) {
+  if (!record) return 'prediction';
+  const explicit = record.analysisType;
+  if (
+    explicit === 'prediction' ||
+    explicit === 'drug_ranking' ||
+    explicit === 'cell_ranking' ||
+    explicit === 'drug_comparison' ||
+    explicit === 'cell_comparison'
+  ) {
+    return explicit;
+  }
+  if (record.type === 'comparison' || record.comparison_meta) {
+    return record.comparison_meta?.mode === 'cells' ? 'cell_comparison' : 'drug_comparison';
+  }
+  if (record.type === 'ranking' || record.ranking_meta) {
+    return record.ranking_meta?.mode === 'cells' ? 'cell_ranking' : 'drug_ranking';
+  }
+  return 'prediction';
+}
+
+export function getAnalysisTypeLabel(analysisType) {
+  switch (analysisType) {
+    case 'drug_ranking':    return 'Drug Ranking';
+    case 'cell_ranking':    return 'Cell Line Ranking';
+    case 'drug_comparison': return 'Compare Drugs';
+    case 'cell_comparison': return 'Compare Cell Lines';
+    default:                return 'Prediction';
+  }
+}
+
+export function createClientRequestId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Shared CSV export for Single Prediction results (used by PredictionView & ResultsView) */
+export function exportPredictionCSV(drugName, cellId, result, shapData = null, timestamp = Date.now()) {
+  if (!result) return;
+  const q25 = result.thresholds?.q25 ?? null;
+  const q75 = result.thresholds?.q75 ?? null;
+  const residual = result.residual ?? (result.actual_ic50 != null && result.mean != null ? Math.abs(result.mean - result.actual_ic50) : null);
+  const uncInfo = getUncertaintyInfo(result);
+  const boundaryOverlap = checkThresholdOverlap(result.lower_ci, result.upper_ci, result.thresholds);
+
+  const rows = [
+    ['Report Title', 'OncoPath Drug Sensitivity & Mechanism Report'],
+    ['Platform', 'OncoPath (Tang & Gottlieb 2021 PathDSP Framework)'],
+    ['Timestamp', new Date(timestamp).toISOString()],
+    [''],
+    ['--- SPECIMEN & COMPOUND PROFILE ---'],
+    ['Drug Tested', drugName],
+    ['Cancer Cell Line', cellId],
+    ['Primary Tissue', result.meta?.tissue || 'Cancer'],
+    ['Cancer Type / Subtype', result.meta?.cancer_type || 'N/A'],
+    [''],
+    ['--- PREDICTED RESPONSE & PHARMACOKINETICS ---'],
+    ['Predicted -log10(IC50) Response (MC Dropout Mean)', result.mean?.toFixed(4)],
+    ['Estimated IC50', responseToIC50(result.mean)],
+    ['IC50 Physiological Definition', 'Concentration required for 50% cellular growth inhibition under standard 72h assay conditions'],
+    ['Actual GDSC -log10(IC50)', result.actual_ic50 != null ? result.actual_ic50.toFixed(4) : 'N/A'],
+    ['Actual Estimated IC50', result.actual_ic50 != null ? responseToIC50(result.actual_ic50) : 'N/A'],
+    ['Absolute Prediction Error (|Actual - Predicted|)', residual != null ? residual.toFixed(4) : 'N/A'],
+    [''],
+    ['--- DRUG-SPECIFIC THRESHOLDS & PHENOTYPE RANGES ---'],
+    ['Threshold Calibration', `Empirically calibrated from all GDSC cell lines tested with ${drugName}`],
+    ['Drug Q25 Cutoff (-log10 IC50)', q25 != null ? q25.toFixed(4) : 'N/A'],
+    ['Drug Q75 Cutoff (-log10 IC50)', q75 != null ? q75.toFixed(4) : 'N/A'],
+    ['Resistant Range', q25 != null ? `Response <= ${q25.toFixed(4)} (IC50 >= ${responseToIC50(q25)})` : 'N/A'],
+    ['Intermediate Range', (q25 != null && q75 != null) ? `${q25.toFixed(4)} < Response < ${q75.toFixed(4)}` : 'N/A'],
+    ['Sensitive Range', q75 != null ? `Response >= ${q75.toFixed(4)} (IC50 <= ${responseToIC50(q75)})` : 'N/A'],
+    ['Sensitivity Classification', result.sensitivity_label],
+    ['Threshold Boundary Note', boundaryOverlap.overlaps ? boundaryOverlap.message : 'Approximate uncertainty interval does not cross Q25 or Q75 cutoff'],
+    [''],
+    ['--- MC PREDICTION STABILITY & UNCERTAINTY (MC DROPOUT) ---'],
+    ['MC Stochastic Passes', '30 stochastic forward passes with active dropout (p = 0.10)'],
+    ['MC Standard Deviation (sigma)', result.std?.toFixed(4) ?? 'N/A'],
+    ['Approx 95% Uncertainty Lower', result.lower_ci?.toFixed(4) ?? 'N/A'],
+    ['Approx 95% Uncertainty Upper', result.upper_ci?.toFixed(4) ?? 'N/A'],
+    ['MC Prediction Stability', `${uncInfo.label} (Stable: sigma < 0.150, Moderately Stable: 0.150 <= sigma < 0.205, Variable: sigma >= 0.205)`],
+    ['Stability Interpretation Note', 'Labels describe consistency across 30 MC Dropout passes and do not represent guaranteed prediction accuracy or clinically validated reliability.'],
+  ];
+
+  if (shapData && Array.isArray(shapData.features)) {
+    rows.push(['']);
+    rows.push(['--- MECHANISTIC SHAP EXPLAINABILITY (DETERMINISTIC INFERENCE) ---']);
+    rows.push(['Explained Deterministic Output f(x)', shapData.predicted_value?.toFixed(4)]);
+    rows.push(['Baseline Expected Value E[f(x)]', shapData.base_value?.toFixed(4)]);
+    rows.push(['Scale Difference Note', 'Primary prediction uses 30-pass MC Dropout mean; SHAP decomposes deterministic eval() inference f(x).']);
+    rows.push(['Feature / Pathway', 'Category', 'SHAP Attribution', 'Impact Direction']);
+    shapData.features.slice(0, 25).forEach(f => {
+      rows.push([
+        f.name,
+        f.type,
+        f.value.toFixed(5),
+        f.value > 0 ? 'Positive SHAP (Higher predicted -log10(IC50) / Sensitivity)' : 'Negative SHAP (Lower predicted -log10(IC50) / Resistance)',
+      ]);
+    });
+  }
+
+  rows.push(['']);
+  rows.push(['Academic Research Disclaimer', 'Computational research output based on GDSC in-vitro cell-line data. Not for clinical diagnosis or patient treatment decisions.']);
+
+  const csv = rows.map(r => r.map(c => `"${String(c ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `OncoPath_${drugName}_${cellId}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/** Shared CSV export for Ranking analyses (used by RankingView & ResultsView) */
+export function exportRankingCSV(mode, target, direction, limit, rows) {
+  if (!Array.isArray(rows) || !rows.length) return;
+  const resolveLabel = (r) => r.sensitivity_label || r.label || (
+    (r.thresholds && (r.ic50 ?? r.mean) != null)
+      ? ((r.ic50 ?? r.mean) >= r.thresholds.q75 ? 'Sensitive' : (r.ic50 ?? r.mean) <= r.thresholds.q25 ? 'Resistant' : 'Intermediate')
+      : (r.z_score != null ? (r.z_score >= 1 ? 'Sensitive' : r.z_score <= -1 ? 'Resistant' : 'Intermediate') : 'Intermediate')
+  );
+  if (mode === 'drugs') {
+    downloadCSV(
+      `OncoPath_Top${limit || rows.length}_Drugs_${target}_${direction || 'sensitive'}.csv`,
+      ['Rank', 'Drug', 'Z-score (vs Drug Baseline)', 'Predicted -log10(IC50)', 'Est. IC50', 'Drug Mean', 'Drug Std', 'Actual GDSC -log10(IC50)', 'Sensitivity Classification (Q25/Q75)'],
+      rows.map((r, i) => {
+        const resp = r.ic50 ?? r.mean ?? null;
+        const z = r.z_score ?? (r.drug == null ? r.score : null);
+        return [
+          i + 1,
+          r.drug || r.name,
+          z != null ? Number(z).toFixed(2) : 'N/A',
+          resp != null ? Number(resp).toFixed(4) : 'N/A',
+          resp != null ? responseToIC50(resp) : 'N/A',
+          r.drug_mean != null ? Number(r.drug_mean).toFixed(4) : 'N/A',
+          r.drug_std != null ? Number(r.drug_std).toFixed(4) : 'N/A',
+          (r.actual_ic50 ?? r.actual) != null ? Number(r.actual_ic50 ?? r.actual).toFixed(4) : 'N/A',
+          resolveLabel(r),
+        ];
+      }),
+    );
+  } else {
+    downloadCSV(
+      `OncoPath_Top${limit || rows.length}_Cells_${target}_${direction || 'sensitive'}.csv`,
+      ['Rank', 'Cell Line', 'Tissue', 'Predicted -log10(IC50)', 'Est. IC50', 'Actual GDSC -log10(IC50)', 'Sensitivity Classification (Q25/Q75)', 'Q25 Threshold', 'Q75 Threshold'],
+      rows.map((r, i) => {
+        const resp = r.ic50 ?? r.mean ?? r.score ?? null;
+        return [
+          i + 1,
+          r.cell || r.name,
+          r.tissue || 'N/A',
+          resp != null ? Number(resp).toFixed(4) : 'N/A',
+          resp != null ? responseToIC50(resp) : 'N/A',
+          (r.actual_ic50 ?? r.actual) != null ? Number(r.actual_ic50 ?? r.actual).toFixed(4) : 'N/A',
+          resolveLabel(r),
+          r.thresholds?.q25 != null ? Number(r.thresholds.q25).toFixed(4) : 'N/A',
+          r.thresholds?.q75 != null ? Number(r.thresholds.q75).toFixed(4) : 'N/A',
+        ];
+      }),
+    );
+  }
+}
+
+/** Shared CSV export for Comparison analyses (used by CompareView & ResultsView) */
+export function exportComparisonCSV(mode, target, rows) {
+  if (!Array.isArray(rows) || !rows.length) return;
+  if (mode === 'drugs') {
+    downloadCSV(
+      `OncoPath_Compare_Drugs_${target}.csv`,
+      ['Drug', 'Predicted -log10(IC50) (MC Mean)', 'Est. IC50', 'MC Std Dev', 'Approx. 95% Uncertainty Interval', 'Actual GDSC -log10(IC50)', 'Sensitivity Classification', 'MC Prediction Stability', 'Threshold Boundary Note'],
+      rows.map(r => {
+        const unc = getUncertaintyInfo(r);
+        const overlap = checkThresholdOverlap(r.lower_ci, r.upper_ci, r.thresholds);
+        return [
+          r.drug,
+          r.mean?.toFixed(4),
+          responseToIC50(r.mean),
+          r.std?.toFixed(4) ?? 'N/A',
+          r.lower_ci != null ? `[${r.lower_ci.toFixed(3)}, ${r.upper_ci?.toFixed(3)}]` : 'N/A',
+          r.actual_ic50?.toFixed(4) ?? 'N/A',
+          r.sensitivity_label,
+          unc.label,
+          overlap.overlaps ? overlap.crossedCutoffs.join(', ') : 'Clear margin',
+        ];
+      }),
+    );
+  } else {
+    downloadCSV(
+      `OncoPath_Compare_Cells_${target}.csv`,
+      ['Cell Line', 'Tissue', 'Predicted -log10(IC50) (MC Mean)', 'Est. IC50', 'MC Std Dev', 'Approx. 95% Uncertainty Interval', 'Actual GDSC -log10(IC50)', 'Sensitivity Classification', 'MC Prediction Stability', 'Threshold Boundary Note'],
+      rows.map(r => {
+        const unc = getUncertaintyInfo(r);
+        const overlap = checkThresholdOverlap(r.lower_ci, r.upper_ci, r.thresholds);
+        return [
+          r.cell,
+          r.tissue,
+          r.mean?.toFixed(4),
+          responseToIC50(r.mean),
+          r.std?.toFixed(4) ?? 'N/A',
+          r.lower_ci != null ? `[${r.lower_ci.toFixed(3)}, ${r.upper_ci?.toFixed(3)}]` : 'N/A',
+          r.actual_ic50?.toFixed(4) ?? 'N/A',
+          r.sensitivity_label,
+          unc.label,
+          overlap.overlaps ? overlap.crossedCutoffs.join(', ') : 'Clear margin',
+        ];
+      }),
+    );
+  }
+}
+
+/** Export any saved history record via its native report format */
+export function exportHistoryRecordCSV(record) {
+  if (!record) return;
+  const aType = getAnalysisType(record);
+  if (aType === 'drug_ranking' || aType === 'cell_ranking') {
+    const meta = record.ranking_meta || {};
+    exportRankingCSV(meta.mode || (aType === 'cell_ranking' ? 'cells' : 'drugs'), meta.target || record.cell || record.drug, meta.direction || 'sensitive', meta.limit || meta.items?.length, meta.items || []);
+  } else if (aType === 'drug_comparison' || aType === 'cell_comparison') {
+    const meta = record.comparison_meta || {};
+    exportComparisonCSV(meta.mode || (aType === 'cell_comparison' ? 'cells' : 'drugs'), meta.target || record.cell || record.drug, meta.items || []);
+  } else {
+    exportPredictionCSV(record.drug, record.cell, record, record.shap || null, record.timestamp);
+  }
 }

@@ -4,6 +4,9 @@ import {
   api,
   appendHistory,
   checkThresholdOverlap,
+  createClientRequestId,
+  exportPredictionCSV,
+  getAnalysisType,
   getUncertaintyInfo,
   responseToIC50,
 } from '../utils/api';
@@ -11,13 +14,14 @@ import SemiCircularGauge from '../components/SemiCircularGauge';
 import ShapChart from '../components/ShapChart';
 import html2pdf from 'html2pdf.js';
 
-export default function PredictionView({ drugs, cells, history, setHistory, initialSelection, user }) {
+export default function PredictionView({ drugs, cells, history, setHistory, initialSelection, viewedRecord, user }) {
   const [selDrug, setSelDrug] = useState(null);
   const [selCell, setSelCell] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState(null);
   const [shap, setShap] = useState(null);
+  const [viewingSavedAt, setViewingSavedAt] = useState(null);
   const [validDrugs, setValidDrugs] = useState(null);
   const [validCells, setValidCells] = useState(null);
   const submittingRef = useRef(false);
@@ -32,9 +36,41 @@ export default function PredictionView({ drugs, cells, history, setHistory, init
         : { value: initialSelection.cell, label: initialSelection.cell });
       setResult(null);
       setShap(null);
+      setViewingSavedAt(null);
       setError('');
     }
   }, [initialSelection, cells]);
+
+  // Restore saved single-prediction record directly without recalculating
+  useEffect(() => {
+    const rec = viewedRecord?.record;
+    if (!rec || getAnalysisType(rec) !== 'prediction' || rec.mean == null) return;
+    setSelDrug(rec.drug ? { value: rec.drug, label: rec.drug } : null);
+    const cellObj = cells.find(c => c.id === rec.cell);
+    setSelCell(rec.cell
+      ? (cellObj
+          ? { value: cellObj.id, label: `${cellObj.id} — ${cellObj.model_name !== cellObj.id ? cellObj.model_name + ' · ' : ''}${cellObj.tissue}` }
+          : { value: rec.cell, label: rec.cell })
+      : null);
+    setResult({
+      _id: rec._id,
+      mean: rec.mean,
+      std: rec.std,
+      lower_ci: rec.lower_ci,
+      upper_ci: rec.upper_ci,
+      sensitivity_label: rec.sensitivity_label,
+      uncertainty_level: rec.uncertainty_level,
+      uncertainty_label: rec.uncertainty_label,
+      actual_ic50: rec.actual_ic50,
+      thresholds: rec.thresholds,
+      meta: rec.meta,
+      z_score: rec.z_score,
+      residual: rec.residual,
+    });
+    setShap(rec.shap || null);
+    setViewingSavedAt(rec.timestamp || Date.now());
+    setError('');
+  }, [viewedRecord, cells]);
 
   // Context-aware cascading dropdown filters
   useEffect(() => {
@@ -79,11 +115,9 @@ export default function PredictionView({ drugs, cells, history, setHistory, init
   const handlePredict = async () => {
     if (!selDrug || !selCell || submittingRef.current) return;
     submittingRef.current = true;
-    const requestId = (typeof crypto !== 'undefined' && crypto.randomUUID)
-      ? crypto.randomUUID()
-      : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const requestId = createClientRequestId();
 
-    setLoading(true); setError(''); setResult(null); setShap(null);
+    setLoading(true); setError(''); setResult(null); setShap(null); setViewingSavedAt(null);
     try {
       const pred = await api.predict(selDrug.value, selCell.value, requestId);
       setResult(pred);
@@ -91,8 +125,11 @@ export default function PredictionView({ drugs, cells, history, setHistory, init
         _id: pred._id,
         drug: selDrug.value,
         cell: selCell.value,
+        selectedDrugs: [selDrug.value],
+        selectedCells: [selCell.value],
         timestamp: Date.now(),
         type: 'single',
+        analysisType: 'prediction',
         ...pred,
       };
       setHistory(prev => appendHistory(prev, entry));
@@ -100,6 +137,22 @@ export default function PredictionView({ drugs, cells, history, setHistory, init
       try {
         const shapData = await api.explain(selDrug.value, selCell.value, 100);
         setShap(shapData);
+        const shapSnapshot = {
+          base_value: shapData.base_value,
+          predicted_value: shapData.predicted_value,
+          total_features: shapData.total_features,
+          total_shap_sum: shapData.total_shap_sum,
+          top_shap_sum: shapData.top_shap_sum,
+          other_shap_sum: shapData.other_shap_sum,
+          additivity_residual: shapData.additivity_residual,
+          features: Array.isArray(shapData.features) ? shapData.features.slice(0, 100) : [],
+        };
+        if (pred._id) {
+          api.savePredictionShap(pred._id, shapSnapshot).catch(() => {});
+          setHistory(prev =>
+            prev.map(r => (r._id && r._id === pred._id ? { ...r, shap: shapSnapshot } : r))
+          );
+        }
       } catch (shapErr) {
         console.warn('SHAP explanation error:', shapErr);
       }
@@ -132,69 +185,7 @@ export default function PredictionView({ drugs, cells, history, setHistory, init
 
   const downloadCSVReport = () => {
     if (!result) return;
-    const rows = [
-      ['Report Title', 'OncoPath Drug Sensitivity & Mechanism Report'],
-      ['Platform', 'OncoPath (Tang & Gottlieb 2021 PathDSP Framework)'],
-      ['Timestamp', new Date().toISOString()],
-      [''],
-      ['--- SPECIMEN & COMPOUND PROFILE ---'],
-      ['Drug Tested', selDrug?.value],
-      ['Cancer Cell Line', selCell?.value],
-      ['Primary Tissue', result.meta?.tissue || 'Cancer'],
-      ['Cancer Type / Subtype', result.meta?.cancer_type || 'N/A'],
-      [''],
-      ['--- PREDICTED RESPONSE & PHARMACOKINETICS ---'],
-      ['Predicted -log10(IC50) Response (MC Dropout Mean)', result.mean?.toFixed(4)],
-      ['Estimated IC50', responseToIC50(result.mean)],
-      ['IC50 Physiological Definition', 'Concentration required for 50% cellular growth inhibition under standard 72h assay conditions'],
-      ['Actual GDSC -log10(IC50)', result.actual_ic50 != null ? result.actual_ic50.toFixed(4) : 'N/A'],
-      ['Actual Estimated IC50', result.actual_ic50 != null ? responseToIC50(result.actual_ic50) : 'N/A'],
-      ['Absolute Prediction Error (|Actual - Predicted|)', residual != null ? residual.toFixed(4) : 'N/A'],
-      [''],
-      ['--- DRUG-SPECIFIC THRESHOLDS & PHENOTYPE RANGES ---'],
-      ['Threshold Calibration', `Empirically calibrated from all GDSC cell lines tested with ${selDrug?.value}`],
-      ['Drug Q25 Cutoff (-log10 IC50)', q25 != null ? q25.toFixed(4) : 'N/A'],
-      ['Drug Q75 Cutoff (-log10 IC50)', q75 != null ? q75.toFixed(4) : 'N/A'],
-      ['Resistant Range', q25 != null ? `Response <= ${q25.toFixed(4)} (IC50 >= ${responseToIC50(q25)})` : 'N/A'],
-      ['Intermediate Range', (q25 != null && q75 != null) ? `${q25.toFixed(4)} < Response < ${q75.toFixed(4)}` : 'N/A'],
-      ['Sensitive Range', q75 != null ? `Response >= ${q75.toFixed(4)} (IC50 <= ${responseToIC50(q75)})` : 'N/A'],
-      ['Sensitivity Classification', result.sensitivity_label],
-      ['Threshold Boundary Note', boundaryOverlap.overlaps ? boundaryOverlap.message : 'Approximate uncertainty interval does not cross Q25 or Q75 cutoff'],
-      [''],
-      ['--- MC PREDICTION STABILITY & UNCERTAINTY (MC DROPOUT) ---'],
-      ['MC Stochastic Passes', '30 stochastic forward passes with active dropout (p = 0.10)'],
-      ['MC Standard Deviation (sigma)', result.std?.toFixed(4)],
-      ['Approx 95% Uncertainty Lower', result.lower_ci?.toFixed(4)],
-      ['Approx 95% Uncertainty Upper', result.upper_ci?.toFixed(4)],
-      ['MC Prediction Stability', `${uncInfo.label} (Stable: sigma < 0.150, Moderately Stable: 0.150 <= sigma < 0.205, Variable: sigma >= 0.205)`],
-      ['Stability Interpretation Note', 'Labels describe consistency across 30 MC Dropout passes and do not represent guaranteed prediction accuracy or clinically validated reliability.'],
-    ];
-
-    if (shap && Array.isArray(shap.features)) {
-      rows.push(['']);
-      rows.push(['--- MECHANISTIC SHAP EXPLAINABILITY (DETERMINISTIC INFERENCE) ---']);
-      rows.push(['Explained Deterministic Output f(x)', shap.predicted_value?.toFixed(4)]);
-      rows.push(['Baseline Expected Value E[f(x)]', shap.base_value?.toFixed(4)]);
-      rows.push(['Scale Difference Note', 'Primary prediction uses 30-pass MC Dropout mean; SHAP decomposes deterministic eval() inference f(x).']);
-      rows.push(['Feature / Pathway', 'Category', 'SHAP Attribution', 'Impact Direction']);
-      shap.features.slice(0, 25).forEach(f => {
-        rows.push([
-          f.name,
-          f.type,
-          f.value.toFixed(5),
-          f.value > 0 ? 'Positive SHAP (Higher predicted -log10(IC50) / Sensitivity)' : 'Negative SHAP (Lower predicted -log10(IC50) / Resistance)'
-        ]);
-      });
-    }
-
-    rows.push(['']);
-    rows.push(['Academic Research Disclaimer', 'Computational research output based on GDSC in-vitro cell-line data. Not for clinical diagnosis or patient treatment decisions.']);
-
-    const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
-    const a = document.createElement('a');
-    a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv);
-    a.download = `OncoPath_${selDrug?.value}_${selCell?.value}.csv`;
-    a.click();
+    exportPredictionCSV(selDrug?.value, selCell?.value, result, shap, viewingSavedAt || Date.now());
   };
 
   return (
@@ -235,6 +226,11 @@ export default function PredictionView({ drugs, cells, history, setHistory, init
             disabled={!selDrug || !selCell || loading}>
             {loading ? '⏳ Computing OncoPath Inference…' : 'Analyze Drug Response →'}
           </button>
+          {viewingSavedAt && (
+            <div className="notice" style={{ marginTop: 10, fontSize: 12 }}>
+              Viewing saved prediction from {new Date(viewingSavedAt).toLocaleString()}. Displayed without recalculating.
+            </div>
+          )}
         </div>
 
         {/* gauge */}
