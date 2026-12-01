@@ -47,7 +47,7 @@ export default function ShapView({ drugs, cells, initialSelection }) {
   return (
     <section className="section active">
       <div className="head">
-        <div><h2>SHAP Explainability</h2><p>How each feature moves the prediction away from the dataset average.</p></div>
+        <div><h2>SHAP Explainability Module</h2><p>Attribution of molecular and biological pathway features towards drug sensitivity and resistance in OncoPath.</p></div>
         <span className="pill" id="shapctx">{selDrug && selCell ? `${selDrug.value} • ${selCell.value}` : '—'}</span>
       </div>
 
@@ -80,8 +80,8 @@ export default function ShapView({ drugs, cells, initialSelection }) {
           <div className="panel">
             <h3>SHAP feature impact</h3>
             <p className="hint">
-              <span style={{ color: 'var(--green)' }}>● Green</span> pushes toward <b>sensitivity</b> (lower IC50). &nbsp;
-              <span style={{ color: 'var(--red)' }}>● Red</span> pushes toward <b>resistance</b> (higher IC50).
+              <span style={{ color: 'var(--green)' }}>● Positive SHAP (Green)</span> increases response toward <b>sensitivity</b> (lower IC50). &nbsp;
+              <span style={{ color: 'var(--red)' }}>● Negative SHAP (Red)</span> decreases response toward <b>resistance</b> (higher IC50).
               Click a feature row for a biological explanation.
             </p>
             <ShapChart
@@ -93,7 +93,7 @@ export default function ShapView({ drugs, cells, initialSelection }) {
         )}
 
         <div className="notice">
-          SHAP values are computed by <b>shap.DeepExplainer</b> applied to the trained PathDSP FNN model,
+          SHAP values are computed by <b>shap.DeepExplainer</b> applied to the trained OncoPath FNN model (PathDSP architecture),
           using a pre-built background sample dataset (<code>shap_background.pt</code>).
           All attributions are real model-derived values — not approximations or illustrative placeholders.
         </div>

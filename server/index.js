@@ -1,11 +1,114 @@
-const express  = require('express');
-const cors     = require('cors');
-const fs       = require('fs');
-const readline = require('readline');
+require('dotenv').config();
+const express      = require('express');
+const cors         = require('cors');
+const cookieParser = require('cookie-parser');
+const bcrypt       = require('bcryptjs');
+const jwt          = require('jsonwebtoken');
+const rateLimit    = require('express-rate-limit');
+const fs           = require('fs');
+const path         = require('path');
+const zlib         = require('zlib');
+const readline     = require('readline');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
+const { MongoClient, ObjectId } = require('mongodb');
 
 const app = express();
-app.use(cors());
+app.set('trust proxy', 1);
+
+const IS_PROD = process.env.NODE_ENV === 'production';
+const ALLOWED_ORIGINS = (process.env.FRONTEND_URL || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || !IS_PROD || ALLOWED_ORIGINS.length === 0 || ALLOWED_ORIGINS.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origin not allowed by CORS'));
+  },
+  credentials: true,
+}));
+app.use(cookieParser());
 app.use(express.json({ limit: '50mb' }));
+
+// ─── Authentication & JWT Configuration ──────────────────────────────────────
+const JWT_SECRET = process.env.JWT_SECRET || (IS_PROD ? null : 'oncopath_precision_oncology_jwt_secret_key_2026_secure_biomedical');
+if (!JWT_SECRET) {
+  console.error('[FATAL] JWT_SECRET environment variable must be set when NODE_ENV=production.');
+  process.exit(1);
+}
+const COOKIE_NAME = 'oncopath_token';
+const COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: IS_PROD,
+  sameSite: IS_PROD ? 'none' : 'lax',
+  maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+};
+
+// Rate limiter for authentication routes (login / register)
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 30, // 30 requests per windowMs
+  message: { error: 'Too many authentication attempts. Please try again after 15 minutes.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Authentication middleware
+function requireAuth(req, res, next) {
+  let token = req.cookies?.[COOKIE_NAME];
+  if (!token && req.headers.authorization) {
+    const parts = req.headers.authorization.split(' ');
+    if (parts.length === 2 && parts[0] === 'Bearer') {
+      token = parts[1];
+    }
+  }
+
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required. Please log in.' });
+  }
+
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = decoded; // { id, email, name }
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: 'Session expired or invalid token. Please log in again.' });
+  }
+}
+
+// ─── MongoDB Configuration ───────────────────────────────────────────────────
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/oncopath';
+let mongoClient = null;
+let mongoDb = null;
+let usersCol = null;
+let predictionsCol = null;
+
+async function initMongo() {
+  try {
+    const timeoutMs = MONGODB_URI.startsWith('mongodb+srv://') ? 8000 : 2500;
+    mongoClient = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: timeoutMs });
+    await mongoClient.connect();
+    mongoDb = mongoClient.db();
+
+    usersCol = mongoDb.collection('users');
+    await usersCol.createIndex({ email: 1 }, { unique: true });
+
+    predictionsCol = mongoDb.collection('predictions');
+    await predictionsCol.createIndex({ userId: 1, timestamp: -1 });
+
+    console.log(`[MongoDB] Connected to database "${mongoDb.databaseName}" at ${MONGODB_URI.replace(/:[^:@]+@/, ':****@')}`);
+  } catch (err) {
+    console.warn(`[MongoDB] Notice: Could not connect to MongoDB (${err.message}). Application running in local fallback mode.`);
+    mongoClient = null;
+    mongoDb = null;
+    usersCol = null;
+    predictionsCol = null;
+  }
+}
 
 // ─── In-memory data stores ────────────────────────────────────────────────────
 const pairMap        = new Map();   // "drug||cell" -> float[]  (1031 features)
@@ -22,10 +125,45 @@ const drugsForCellMap = new Map();  // cell -> Set of tested drugs
 const cellsForDrugMap = new Map();  // drug -> Set of tested cells
 
 // ─── Data loader ─────────────────────────────────────────────────────────────
+const DATA_FILE_PATH = path.resolve(__dirname, process.env.DATA_PATH || '../input.txt');
+const META_FILE_PATH = path.resolve(__dirname, process.env.META_PATH || './metadata.csv');
+
+async function ensureDataset() {
+  if (fs.existsSync(DATA_FILE_PATH)) return;
+  const dataUrl = (process.env.DATA_URL || '').trim();
+  if (!dataUrl) {
+    throw new Error(
+      `Dataset not found at ${DATA_FILE_PATH}. Place input.txt locally or set DATA_URL in production environment variables.`
+    );
+  }
+  console.log(`Dataset not found locally; downloading from DATA_URL to ${DATA_FILE_PATH} …`);
+  fs.mkdirSync(path.dirname(DATA_FILE_PATH), { recursive: true });
+  const res = await fetch(dataUrl);
+  if (!res.ok || !res.body) {
+    throw new Error(`Failed to download dataset from DATA_URL (HTTP ${res.status})`);
+  }
+  const tmpPath = `${DATA_FILE_PATH}.tmp`;
+  const isGzip = dataUrl.toLowerCase().split('?')[0].endsWith('.gz');
+  const nodeStream = Readable.fromWeb(res.body);
+  try {
+    if (isGzip) {
+      await pipeline(nodeStream, zlib.createGunzip(), fs.createWriteStream(tmpPath));
+    } else {
+      await pipeline(nodeStream, fs.createWriteStream(tmpPath));
+    }
+    fs.renameSync(tmpPath, DATA_FILE_PATH);
+    console.log('Dataset downloaded and extracted successfully.');
+  } catch (err) {
+    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    throw err;
+  }
+}
+
 async function loadData() {
-  console.log("Loading input.txt …");
+  await ensureDataset();
+  console.log(`Loading ${DATA_FILE_PATH} …`);
   const rl = readline.createInterface({
-    input: fs.createReadStream('../input.txt'),
+    input: fs.createReadStream(DATA_FILE_PATH),
     crlfDelay: Infinity,
   });
 
@@ -77,10 +215,10 @@ async function loadData() {
   console.log(`Loaded ${pairMap.size} pairs, ${drugs.size} drugs, ${cells.size} cells.`);
 
   // Load metadata.csv
-  if (fs.existsSync('./metadata.csv')) {
+  if (fs.existsSync(META_FILE_PATH)) {
     console.log("Loading metadata.csv …");
     const metaRl = readline.createInterface({
-      input: fs.createReadStream('./metadata.csv'),
+      input: fs.createReadStream(META_FILE_PATH),
       crlfDelay: Infinity,
     });
 
@@ -111,11 +249,14 @@ async function loadData() {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+// In PathDSP, target response is -log10(IC50).
+// Higher response values denote lower IC50 (greater potency and higher sensitivity).
+// Lower response values denote higher IC50 (cellular resistance).
 function getSensitivityLabel(drug, ic50) {
   const t = drugResponses.get(drug);
   if (!t) return 'Unknown';
-  if (ic50 <= t.q25) return 'Sensitive';
-  if (ic50 >= t.q75) return 'Resistant';
+  if (ic50 >= t.q75) return 'Sensitive';
+  if (ic50 <= t.q25) return 'Resistant';
   return 'Intermediate';
 }
 
@@ -140,12 +281,13 @@ function cleanFeatureName(rawName) {
   return { name, type };
 }
 
-const PY_HOSTS = [
+const PY_HOSTS = Array.from(new Set([
+  process.env.PYTHON_SERVICE_URL,
   'http://127.0.0.1:8000',
   'http://localhost:8000',
   'http://127.0.0.1:8001',
   'http://localhost:8001',
-];
+].filter(Boolean).map(u => u.replace(/\/+$/, ''))));
 
 async function callPython(path, body) {
   let lastErr = null;
@@ -211,30 +353,261 @@ app.get('/api/stats', async (req, res) => {
     cells: cells.size,
     pairs: pairMap.size,
     python_online: pyOnline,
+    mongodb_connected: Boolean(predictionsCol),
+    mongodb_database: mongoDb ? mongoDb.databaseName : null,
   });
 });
 
+// ─── API: Authentication ─────────────────────────────────────────────────────
+app.post('/api/auth/register', authLimiter, async (req, res) => {
+  if (!usersCol) {
+    return res.status(503).json({ error: 'Database service unavailable. Please ensure MongoDB is running.' });
+  }
+
+  const { name, email, password } = req.body;
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    return res.status(400).json({ error: 'Full name is required.' });
+  }
+  if (!email || typeof email !== 'string' || !email.trim()) {
+    return res.status(400).json({ error: 'Email address is required.' });
+  }
+
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const cleanEmail = email.toLowerCase().trim();
+  if (!emailRegex.test(cleanEmail)) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  }
+
+  if (!password || typeof password !== 'string' || password.length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+  }
+
+  try {
+    const existing = await usersCol.findOne({ email: cleanEmail });
+    if (existing) {
+      return res.status(409).json({ error: 'An account with this email address already exists.' });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const passwordHash = await bcrypt.hash(password, salt);
+
+    const doc = {
+      name: name.trim(),
+      email: cleanEmail,
+      passwordHash,
+      createdAt: new Date(),
+      lastLogin: new Date(),
+    };
+
+    const result = await usersCol.insertOne(doc);
+    const userId = result.insertedId.toString();
+
+    const token = jwt.sign(
+      { id: userId, email: doc.email, name: doc.name },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
+    res.cookie(COOKIE_NAME, token, COOKIE_OPTIONS);
+    res.status(201).json({
+      message: 'Account registered successfully.',
+      token,
+      user: { id: userId, name: doc.name, email: doc.email },
+    });
+  } catch (err) {
+    if (err.code === 11000) {
+      return res.status(409).json({ error: 'An account with this email address already exists.' });
+    }
+    res.status(500).json({ error: 'Failed to create account. Please try again.' });
+  }
+});
+
+app.post('/api/auth/login', authLimiter, async (req, res) => {
+  if (!usersCol) {
+    return res.status(503).json({ error: 'Database service unavailable. Please ensure MongoDB is running.' });
+  }
+
+  const { email, password } = req.body;
+  if (!email || !password) {
+    return res.status(400).json({ error: 'Email and password are required.' });
+  }
+
+  const cleanEmail = String(email).toLowerCase().trim();
+
+  try {
+    const user = await usersCol.findOne({ email: cleanEmail });
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    if (!isMatch) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    await usersCol.updateOne({ _id: user._id }, { $set: { lastLogin: new Date() } });
+
+    const userId = user._id.toString();
+    const token = jwt.sign(
+      { id: userId, email: user.email, name: user.name },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
+    res.cookie(COOKIE_NAME, token, COOKIE_OPTIONS);
+    res.json({
+      message: 'Logged in successfully.',
+      token,
+      user: { id: userId, name: user.name, email: user.email },
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Login failed. Please try again.' });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const { maxAge, ...clearOpts } = COOKIE_OPTIONS;
+  res.clearCookie(COOKIE_NAME, clearOpts);
+  res.json({ message: 'Logged out successfully.' });
+});
+
+app.get('/api/auth/me', requireAuth, async (req, res) => {
+  try {
+    if (usersCol) {
+      let uId;
+      try { uId = new ObjectId(req.user.id); } catch {}
+      if (uId) {
+        const user = await usersCol.findOne({ _id: uId });
+        if (user) {
+          return res.json({
+            user: {
+              id: user._id.toString(),
+              name: user.name,
+              email: user.email,
+              createdAt: user.createdAt,
+            },
+          });
+        }
+      }
+    }
+    res.json({ user: { id: req.user.id, name: req.user.name, email: req.user.email } });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to retrieve profile.' });
+  }
+});
+
+// In-memory concurrency guard to prevent duplicate predictions from concurrent/double-click requests
+const pendingPredictions = new Map();
+
 // ─── API: single prediction ───────────────────────────────────────────────────
-app.post('/api/predict', async (req, res) => {
-  const { drug, cell } = req.body;
+app.post('/api/predict', requireAuth, async (req, res) => {
+  const { drug, cell, requestId } = req.body;
   if (!drug || !cell) return res.status(400).json({ error: 'drug and cell are required' });
   const features = pairMap.get(`${drug}||${cell}`);
   if (!features) return res.status(404).json({ error: `Pair "${drug} | ${cell}" not found in dataset` });
 
-  try {
+  const flightKey = requestId
+    ? `${req.user.id}||req||${requestId}`
+    : `${req.user.id}||${drug}||${cell}`;
+
+  if (pendingPredictions.has(flightKey)) {
+    try {
+      const sharedData = await pendingPredictions.get(flightKey);
+      return res.json(sharedData);
+    } catch (err) {
+      return res.status(503).json({ error: err.message || 'Python model service is not running.' });
+    }
+  }
+
+  const runPromise = (async () => {
     const data = await callPython('/predict_with_confidence', { features });
     data.sensitivity_label = getSensitivityLabel(drug, data.mean);
     data.actual_ic50       = actualResponses.get(`${drug}||${cell}`) ?? null;
-    data.thresholds        = drugResponses.get(drug);
+    const t = drugResponses.get(drug);
+    data.thresholds        = t ? { q25: t.q25, q75: t.q75 } : null;
+    const dStats = drugStats.get(drug);
+    data.z_score           = dStats && dStats.std > 0 ? (data.mean - dStats.mean) / dStats.std : null;
+    data.drug_mean         = dStats?.mean ?? null;
+    data.drug_std          = dStats?.std ?? null;
     data.meta              = cellMeta(cell);
+
+    // Auto-save prediction to MongoDB associated with the authenticated user
+    if (predictionsCol) {
+      try {
+        const estIC50uM = Math.pow(10, -data.mean);
+        const record = {
+          userId: req.user.id,
+          userEmail: req.user.email,
+          userName: req.user.name,
+          type: 'single',
+          drug,
+          cell,
+          mean: data.mean,
+          predicted_neg_log_ic50: data.mean,
+          estimated_ic50_um: estIC50uM,
+          actual_ic50: data.actual_ic50,
+          z_score: data.z_score,
+          sensitivity_label: data.sensitivity_label,
+          uncertainty_level: data.uncertainty_level,
+          uncertainty_label: data.uncertainty_label,
+          std: data.std,
+          lower_ci: data.lower_ci,
+          upper_ci: data.upper_ci,
+          residual: data.actual_ic50 != null ? Math.abs(data.mean - data.actual_ic50) : null,
+          thresholds: data.thresholds,
+          meta: data.meta,
+          clientRequestId: requestId || null,
+          timestamp: new Date(),
+        };
+
+        // Idempotency / deduplication guard:
+        // 1) If clientRequestId matches an already stored record for this user, return it.
+        // 2) Otherwise, block accidental rapid duplicates within 2000ms for the same user/drug/cell.
+        let existing = null;
+        if (requestId) {
+          existing = await predictionsCol.findOne({
+            userId: req.user.id,
+            clientRequestId: requestId,
+          });
+        }
+        if (!existing && !requestId) {
+          const recentThreshold = new Date(Date.now() - 2000);
+          existing = await predictionsCol.findOne({
+            userId: req.user.id,
+            drug,
+            cell,
+            type: 'single',
+            timestamp: { $gte: recentThreshold },
+          });
+        }
+
+        if (existing) {
+          data._id = existing._id.toString();
+        } else {
+          const inserted = await predictionsCol.insertOne(record);
+          data._id = inserted.insertedId.toString();
+        }
+      } catch (dbErr) {
+        console.warn('[MongoDB] Auto-save warning:', dbErr.message);
+      }
+    }
+
+    return data;
+  })();
+
+  pendingPredictions.set(flightKey, runPromise);
+  try {
+    const data = await runPromise;
     res.json(data);
   } catch (err) {
-    res.status(503).json({ error: 'Python model service is not running. Start it with: uvicorn main:app --port 8000' });
+    res.status(503).json({ error: 'Python model service is not running. Start it with: cd model_service && python main.py' });
+  } finally {
+    pendingPredictions.delete(flightKey);
   }
 });
 
 // ─── API: SHAP explanation ────────────────────────────────────────────────────
-app.post('/api/explain', async (req, res) => {
+app.post('/api/explain', requireAuth, async (req, res) => {
   const { drug, cell, limit = 100 } = req.body;
   if (!drug || !cell) return res.status(400).json({ error: 'drug and cell are required' });
   const features = pairMap.get(`${drug}||${cell}`);
@@ -248,9 +621,14 @@ app.post('/api/explain', async (req, res) => {
       return { name, type, raw_name: rawName, value: item.shap_value, index: item.index };
     });
     res.json({
-      base_value:      data.base_value,
-      predicted_value: data.predicted_value,
-      features:        enriched,
+      base_value:          data.base_value,
+      predicted_value:     data.predicted_value,
+      total_features:      data.total_features || featureNames.length || 1031,
+      total_shap_sum:      data.total_shap_sum,
+      top_shap_sum:        data.top_shap_sum,
+      other_shap_sum:      data.other_shap_sum,
+      additivity_residual: data.additivity_residual,
+      features:            enriched,
     });
   } catch (err) {
     res.status(503).json({ error: 'Python model service is not running.' });
@@ -258,7 +636,7 @@ app.post('/api/explain', async (req, res) => {
 });
 
 // ─── API: rank drugs for a cell line (batch) ──────────────────────────────────
-app.get('/api/rank/:cell', async (req, res) => {
+app.get('/api/rank/:cell', requireAuth, async (req, res) => {
   const cell       = req.params.cell;
   const limit      = parseInt(req.query.limit) || 10;
   const direction  = req.query.direction || 'sensitive'; // 'sensitive' | 'resistant'
@@ -276,12 +654,11 @@ app.get('/api/rank/:cell', async (req, res) => {
       const stats = drugStats.get(drug) || { mean: 0, std: 1 };
       const z_score = stats.std > 0 ? (ic50 - stats.mean) / stats.std : 0;
 
-      let label = 'Intermediate';
-      if (z_score <= -1) {
-        label = 'Sensitive';
-      } else if (z_score >= 1) {
-        label = 'Resistant';
-      }
+      // Use consistent drug-specific Q25/Q75 thresholds from reference dataset
+      const t = drugResponses.get(drug);
+      const q25 = t?.q25;
+      const q75 = t?.q75;
+      const label = getSensitivityLabel(drug, ic50);
 
       return {
         drug,
@@ -291,10 +668,13 @@ app.get('/api/rank/:cell', async (req, res) => {
         drug_std:          stats.std,
         actual_ic50:       actualResponses.get(p) ?? null,
         sensitivity_label: label,
+        thresholds:        (q25 != null && q75 != null) ? { q25, q75 } : null,
       };
     });
 
-    results.sort((a, b) => direction === 'resistant' ? b.z_score - a.z_score : a.z_score - b.z_score);
+    // Direction 'sensitive': highest Z-score first (b - a)
+    // Direction 'resistant': lowest Z-score first (a - b)
+    results.sort((a, b) => direction === 'resistant' ? a.z_score - b.z_score : b.z_score - a.z_score);
 
     const topResults = results.slice(0, limit);
     res.json(topResults);
@@ -304,7 +684,7 @@ app.get('/api/rank/:cell', async (req, res) => {
 });
 
 // ─── API: rank cell lines for a drug (batch) ──────────────────────────────────
-app.get('/api/rank-cells/:drug', async (req, res) => {
+app.get('/api/rank-cells/:drug', requireAuth, async (req, res) => {
   const drug       = req.params.drug;
   const limit      = parseInt(req.query.limit) || 10;
   const direction  = req.query.direction || 'sensitive';
@@ -325,8 +705,9 @@ app.get('/api/rank-cells/:drug', async (req, res) => {
       const cell = p.split('||')[1];
       const ic50 = predictions[i];
       let label = 'Intermediate';
-      if (ic50 <= q25) label = 'Sensitive';
-      else if (ic50 >= q75) label = 'Resistant';
+      // Higher response indicates greater sensitivity
+      if (ic50 >= q75) label = 'Sensitive';
+      else if (ic50 <= q25) label = 'Resistant';
 
       return {
         cell,
@@ -338,7 +719,9 @@ app.get('/api/rank-cells/:drug', async (req, res) => {
       };
     });
 
-    results.sort((a, b) => direction === 'resistant' ? b.ic50 - a.ic50 : a.ic50 - b.ic50);
+    // Direction 'sensitive': highest response first (b - a)
+    // Direction 'resistant': lowest response first (a - b)
+    results.sort((a, b) => direction === 'resistant' ? a.ic50 - b.ic50 : b.ic50 - a.ic50);
 
     const topResults = results.slice(0, limit);
 
@@ -348,21 +731,36 @@ app.get('/api/rank-cells/:drug', async (req, res) => {
   }
 });
 
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }));
+  return results;
+}
+
 // ─── API: compare multiple drugs on one cell line ─────────────────────────────
-app.post('/api/compare', async (req, res) => {
+app.post('/api/compare', requireAuth, async (req, res) => {
   const { cell, drugs: drugList } = req.body;
-  if (!cell || !Array.isArray(drugList) || drugList.length < 2)
-    return res.status(400).json({ error: 'cell and at least 2 drugs required' });
+  if (!cell || !Array.isArray(drugList) || drugList.length < 1)
+    return res.status(400).json({ error: 'cell and at least 1 drug required' });
 
   const valid = drugList.filter(d => pairMap.has(`${d}||${cell}`));
   if (!valid.length) return res.status(404).json({ error: 'No pairs found for given drugs/cell' });
 
   try {
     const featuresList = valid.map(d => pairMap.get(`${d}||${cell}`));
-    const { predictions } = await callPython('/predict_batch', { features_list: featuresList });
 
-    // MC Confidence for each
-    const results = await Promise.all(valid.map(async (drug, i) => {
+    // Bounded-concurrency MC Dropout inference (prevents CPU/RAM spikes on large selections)
+    const results = await mapWithConcurrency(valid, 4, async (drug, i) => {
+      const t = drugResponses.get(drug);
+      const thresholds = t ? { q25: t.q25, q75: t.q75 } : null;
       try {
         const conf = await callPython('/predict_with_confidence', { features: featuresList[i] });
         return {
@@ -370,22 +768,45 @@ app.post('/api/compare', async (req, res) => {
           ...conf,
           sensitivity_label: getSensitivityLabel(drug, conf.mean),
           actual_ic50:       actualResponses.get(`${drug}||${cell}`) ?? null,
-          thresholds:        drugResponses.get(drug),
+          thresholds,
         };
       } catch {
-        return {
-          drug,
-          mean:              predictions[i],
-          std:               null,
-          lower_ci:          null,
-          upper_ci:          null,
-          confidence_label:  'unknown',
-          sensitivity_label: getSensitivityLabel(drug, predictions[i]),
-          actual_ic50:       actualResponses.get(`${drug}||${cell}`) ?? null,
-          thresholds:        drugResponses.get(drug),
-        };
+        // Fallback to single deterministic pass if MC call fails; otherwise mark partial failure
+        try {
+          const single = await callPython('/predict', { features: featuresList[i] });
+          return {
+            drug,
+            mean:              single.predicted_log_ic50,
+            std:               null,
+            lower_ci:          null,
+            upper_ci:          null,
+            uncertainty_level: 'unknown',
+            uncertainty_label: 'Unknown',
+            sensitivity_label: getSensitivityLabel(drug, single.predicted_log_ic50),
+            actual_ic50:       actualResponses.get(`${drug}||${cell}`) ?? null,
+            thresholds,
+          };
+        } catch {
+          return {
+            drug,
+            mean:              null,
+            std:               null,
+            lower_ci:          null,
+            upper_ci:          null,
+            uncertainty_level: 'unknown',
+            uncertainty_label: 'Unknown',
+            sensitivity_label: null,
+            actual_ic50:       actualResponses.get(`${drug}||${cell}`) ?? null,
+            thresholds,
+            error:             true,
+          };
+        }
       }
-    }));
+    });
+
+    if (results.length > 0 && results.every(r => r.error)) {
+      return res.status(503).json({ error: 'Python model service is not running.' });
+    }
 
     res.json(results);
   } catch (err) {
@@ -394,30 +815,39 @@ app.post('/api/compare', async (req, res) => {
 });
 
 // ─── API: compare multiple cell lines for one drug ────────────────────────────
-app.post('/api/compare-cells', async (req, res) => {
+app.post('/api/compare-cells', requireAuth, async (req, res) => {
   const { drug, cells: cellList } = req.body;
-  if (!drug || !Array.isArray(cellList) || cellList.length < 2)
-    return res.status(400).json({ error: 'drug and at least 2 cells required' });
+  if (!drug || !Array.isArray(cellList) || cellList.length < 1)
+    return res.status(400).json({ error: 'drug and at least 1 cell required' });
 
   const valid = cellList.filter(c => pairMap.has(`${drug}||${c}`));
   if (!valid.length) return res.status(404).json({ error: 'No pairs found' });
 
   try {
     const featuresList = valid.map(c => pairMap.get(`${drug}||${c}`));
-    const results = await Promise.all(valid.map(async (cell, i) => {
+    const t = drugResponses.get(drug);
+    const thresholds = t ? { q25: t.q25, q75: t.q75 } : null;
+
+    const results = await mapWithConcurrency(valid, 4, async (cell, i) => {
       try {
         const conf = await callPython('/predict_with_confidence', { features: featuresList[i] });
         return {
           cell,
           ...cellMeta(cell),
           ...conf,
+          sensitivity_label: getSensitivityLabel(drug, conf.mean),
           actual_ic50: actualResponses.get(`${drug}||${cell}`) ?? null,
-          thresholds:  drugResponses.get(drug),
+          thresholds,
         };
       } catch {
         return { cell, ...cellMeta(cell), error: true };
       }
-    }));
+    });
+
+    if (results.length > 0 && results.every(r => r.error)) {
+      return res.status(503).json({ error: 'Python model service is not running.' });
+    }
+
     res.json(results);
   } catch (err) {
     res.status(503).json({ error: 'Python model service is not running.' });
@@ -425,7 +855,7 @@ app.post('/api/compare-cells', async (req, res) => {
 });
 
 // ─── API: Prediction Explorer (search / filter / paginate) ───────────────────
-app.get('/api/explorer', (req, res) => {
+app.get('/api/explorer', requireAuth, (req, res) => {
   const { search = '', tissue = '', drug: drugFilter = '', cell: cellFilter = '', page = 1, limit = 50 } = req.query;
   const pg  = Math.max(1, parseInt(page));
   const lim = Math.min(200, Math.max(1, parseInt(limit)));
@@ -459,7 +889,7 @@ app.get('/api/explorer', (req, res) => {
   const start = (pg - 1) * lim;
   const slice = results.slice(start, start + lim);
 
-  res.json({ total, page: pg, limit: lim, results: slice });
+  res.json({ total, dataset_total: pairMap.size, page: pg, limit: lim, results: slice });
 });
 
 // ─── API: distinct tissues for filter dropdowns ───────────────────────────────
@@ -469,7 +899,185 @@ app.get('/api/tissues', (req, res) => {
   res.json([...set].sort());
 });
 
+function resolveUncertaintyFields(d) {
+  if (d.std != null && !isNaN(d.std)) {
+    if (d.std < 0.15) return { uncertainty_level: 'low', uncertainty_label: 'Stable' };
+    if (d.std < 0.205) return { uncertainty_level: 'moderate', uncertainty_label: 'Moderately Stable' };
+    return { uncertainty_level: 'high', uncertainty_label: 'Variable' };
+  }
+  const curLevel = String(d.uncertainty_level || '').toLowerCase();
+  if (curLevel === 'low') return { uncertainty_level: 'low', uncertainty_label: 'Stable' };
+  if (curLevel === 'moderate') return { uncertainty_level: 'moderate', uncertainty_label: 'Moderately Stable' };
+  if (curLevel === 'high') return { uncertainty_level: 'high', uncertainty_label: 'Variable' };
+
+  const legacy = String(d.confidence_label || '').toLowerCase();
+  if (legacy.includes('high')) return { uncertainty_level: 'low', uncertainty_label: 'Stable' };
+  if (legacy.includes('moderate')) return { uncertainty_level: 'moderate', uncertainty_label: 'Moderately Stable' };
+  if (legacy.includes('low')) return { uncertainty_level: 'high', uncertainty_label: 'Variable' };
+  return { uncertainty_level: null, uncertainty_label: null };
+}
+
+// ─── API: Prediction History (Personalized & Isolated by User) ─────────────
+app.get('/api/history', requireAuth, async (req, res) => {
+  if (!predictionsCol) {
+    return res.json({ connected: false, source: 'fallback', history: [] });
+  }
+  try {
+    // Strictly isolate by the authenticated user's ID
+    const docs = await predictionsCol
+      .find({ userId: req.user.id })
+      .sort({ timestamp: -1 })
+      .limit(200)
+      .toArray();
+
+    const history = docs.map(d => {
+      const type = d.type || (d.ranking_meta ? 'ranking' : 'single');
+      const meanVal = d.mean ?? d.predicted_neg_log_ic50;
+      const dStats = (type === 'single' && d.drug) ? drugStats.get(d.drug) : null;
+      const zScore = d.z_score ?? (type === 'single' && dStats && meanVal != null && dStats.std > 0
+        ? (meanVal - dStats.mean) / dStats.std
+        : null);
+      const unc = resolveUncertaintyFields(d);
+      const tRef = (type === 'single' && d.drug) ? drugResponses.get(d.drug) : null;
+      const thresholds = (d.thresholds?.q25 != null && d.thresholds?.q75 != null)
+        ? d.thresholds
+        : (tRef ? { q25: tRef.q25, q75: tRef.q75 } : null);
+
+      return {
+        _id: d._id.toString(),
+        userId: d.userId,
+        type,
+        drug: d.drug,
+        cell: d.cell,
+        mean: meanVal,
+        predicted_neg_log_ic50: d.predicted_neg_log_ic50 ?? d.mean,
+        estimated_ic50_um: d.estimated_ic50_um ?? (meanVal != null ? Math.pow(10, -meanVal) : null),
+        actual_ic50: d.actual_ic50,
+        z_score: zScore,
+        sensitivity_label: d.sensitivity_label,
+        uncertainty_level: unc.uncertainty_level,
+        uncertainty_label: unc.uncertainty_label,
+        std: d.std,
+        lower_ci: d.lower_ci,
+        upper_ci: d.upper_ci,
+        residual: d.residual ?? (d.actual_ic50 != null && meanVal != null ? Math.abs(meanVal - d.actual_ic50) : null),
+        thresholds,
+        meta: d.meta,
+        ranking_meta: d.ranking_meta,
+        timestamp: d.timestamp ? new Date(d.timestamp).getTime() : Date.now(),
+      };
+    });
+
+    res.json({ connected: true, source: 'mongodb', history });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to retrieve prediction history', details: err.message });
+  }
+});
+
+app.post('/api/history', requireAuth, async (req, res) => {
+  if (!predictionsCol) {
+    return res.status(200).json({ connected: false, saved: false, message: 'MongoDB not connected, client storage in use.' });
+  }
+  try {
+    const entry = req.body;
+    const isRanking = entry.type === 'ranking' || Boolean(entry.ranking_meta);
+
+    if (!isRanking && (!entry.drug || !entry.cell)) {
+      return res.status(400).json({ error: 'drug and cell required for single prediction' });
+    }
+
+    const unc = resolveUncertaintyFields(entry);
+    const doc = {
+      userId: req.user.id,
+      userEmail: req.user.email,
+      userName: req.user.name,
+      type: isRanking ? 'ranking' : 'single',
+      drug: entry.drug || null,
+      cell: entry.cell || null,
+      mean: entry.mean ?? entry.predicted_neg_log_ic50 ?? null,
+      predicted_neg_log_ic50: entry.predicted_neg_log_ic50 ?? entry.mean ?? null,
+      estimated_ic50_um: entry.estimated_ic50_um ?? (entry.mean != null ? Math.pow(10, -entry.mean) : null),
+      actual_ic50: entry.actual_ic50 ?? null,
+      z_score: entry.z_score ?? null,
+      sensitivity_label: entry.sensitivity_label ?? null,
+      uncertainty_level: unc.uncertainty_level,
+      uncertainty_label: unc.uncertainty_label,
+      std: entry.std ?? null,
+      lower_ci: entry.lower_ci ?? null,
+      upper_ci: entry.upper_ci ?? null,
+      residual: entry.residual ?? (entry.actual_ic50 != null && entry.mean != null ? Math.abs(entry.mean - entry.actual_ic50) : null),
+      thresholds: entry.thresholds ?? null,
+      meta: entry.meta ?? null,
+      ranking_meta: entry.ranking_meta ?? null,
+      timestamp: entry.timestamp ? new Date(entry.timestamp) : new Date(),
+    };
+
+    // Deduplication guard: prevent accidental duplicate records inserted within 3000ms
+    const recentThreshold = new Date(Date.now() - 3000);
+    const duplicateQuery = {
+      userId: req.user.id,
+      type: doc.type,
+      timestamp: { $gte: recentThreshold },
+    };
+    if (doc.type === 'single') {
+      duplicateQuery.drug = doc.drug;
+      duplicateQuery.cell = doc.cell;
+    } else if (doc.ranking_meta) {
+      duplicateQuery['ranking_meta.target'] = doc.ranking_meta.target;
+      duplicateQuery['ranking_meta.mode'] = doc.ranking_meta.mode;
+    }
+
+    const existing = await predictionsCol.findOne(duplicateQuery);
+    if (existing) {
+      return res.json({ connected: true, saved: true, id: existing._id.toString(), duplicatePrevented: true });
+    }
+
+    const result = await predictionsCol.insertOne(doc);
+    res.json({ connected: true, saved: true, id: result.insertedId.toString() });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to write history to MongoDB', details: err.message });
+  }
+});
+
+app.delete('/api/history', requireAuth, async (req, res) => {
+  if (!predictionsCol) {
+    return res.json({ connected: false, deleted: 0 });
+  }
+  try {
+    // Only delete records belonging to this authenticated user
+    const result = await predictionsCol.deleteMany({ userId: req.user.id });
+    res.json({ connected: true, deleted: result.deletedCount });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to delete MongoDB history', details: err.message });
+  }
+});
+
+app.delete('/api/history/:id', requireAuth, async (req, res) => {
+  if (!predictionsCol) {
+    return res.json({ connected: false, deleted: 0 });
+  }
+  try {
+    let qId;
+    try {
+      qId = new ObjectId(req.params.id);
+    } catch {
+      return res.status(400).json({ error: 'Invalid prediction ID' });
+    }
+
+    // Ensure the record belongs to the requesting user
+    const result = await predictionsCol.deleteOne({ _id: qId, userId: req.user.id });
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ error: 'Prediction not found or unauthorized' });
+    }
+    res.json({ connected: true, deleted: result.deletedCount });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to delete prediction item', details: err.message });
+  }
+});
+
 // ─── Bootstrap ───────────────────────────────────────────────────────────────
-loadData().then(() => {
-  app.listen(5000, () => console.log('Node server → http://localhost:5000'));
+const PORT = process.env.PORT || 5000;
+loadData().then(async () => {
+  await initMongo();
+  app.listen(PORT, () => console.log(`OncoPath Node server → http://localhost:${PORT}`));
 });

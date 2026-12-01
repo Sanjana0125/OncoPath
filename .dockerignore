@@ -1,0 +1,12 @@
+**/node_modules
+**/__pycache__
+**/*.pyc
+**/.env
+**/.env.*
+!**/.env.example
+_backup_*
+client/build
+.git
+input.txt
+input.txt.gz
+model_service/shap_background_backup_original.pt

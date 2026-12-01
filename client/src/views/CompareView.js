@@ -1,6 +1,15 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import Select from '../components/OptimizedSelect';
-import { api, downloadCSV } from '../utils/api';
+import {
+  api,
+  checkThresholdOverlap,
+  downloadCSV,
+  getUncertaintyInfo,
+  responseToIC50,
+} from '../utils/api';
+
+const BATCH_SIZE = 25;
+const PAGE_SIZE = 20;
 
 export default function CompareView({ drugs: initialDrugs, cells: initialCells, initialMode = 'drugs' }) {
   const [mode,              setMode]              = useState(initialMode);  // 'drugs' | 'cells'
@@ -15,8 +24,12 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
   const [loadingValidDrugs, setLoadingValidDrugs] = useState(false);
   const [loadingValidCells, setLoadingValidCells] = useState(false);
   const [loading,           setLoading]           = useState(false);
+  const [progress,          setProgress]          = useState(null);
+  const [partialWarning,    setPartialWarning]    = useState('');
   const [error,             setError]             = useState('');
   const [results,           setResults]           = useState(null);
+  const [page,              setPage]              = useState(1);
+  const submittingRef = useRef(false);
 
   // Sync mode if initialMode prop updates
   useEffect(() => {
@@ -76,6 +89,8 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
     setSelDrugs([]);      // Clear selected drugs as requested
     setResults(null);
     setError('');
+    setPartialWarning('');
+    setPage(1);
 
     if (selected?.value) {
       setLoadingValidDrugs(true);
@@ -95,6 +110,8 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
     setSelCells([]);      // Clear selected cell lines as requested
     setResults(null);
     setError('');
+    setPartialWarning('');
+    setPage(1);
 
     if (selected?.value) {
       setLoadingValidCells(true);
@@ -111,7 +128,7 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
     control: (b, state) => ({
       ...b,
       background: 'var(--bg)',
-      borderColor: state.isDisabled ? 'rgba(255,255,255,.05)' : 'var(--line)',
+      borderColor: 'var(--line)',
       color: 'var(--text)',
       minHeight: 42,
       borderRadius: 11,
@@ -164,52 +181,98 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
 
   const handleDrugsChange = (selected) => {
     const list = Array.isArray(selected) ? selected : selected ? [selected] : [];
-    if (list.length <= 6) {
-      setSelDrugs(list);
-    }
+    setSelDrugs(list);
   };
 
   const handleCellsChange = (selected) => {
     const list = Array.isArray(selected) ? selected : selected ? [selected] : [];
-    if (list.length <= 6) {
-      setSelCells(list);
-    }
+    setSelCells(list);
   };
 
   const handleCompare = async () => {
-    setLoading(true); setError(''); setResults(null);
+    if (submittingRef.current || loading) return;
+
+    if (mode === 'drugs') {
+      if (!selCell) {
+        setError('Please select a cancer cell line first.');
+        return;
+      }
+      if (selDrugs.length < 2) {
+        setError('Please select at least 2 drugs to compare.');
+        return;
+      }
+    } else {
+      if (!selDrug) {
+        setError('Please select a drug / compound first.');
+        return;
+      }
+      if (selCells.length < 2) {
+        setError('Please select at least 2 cancer cell lines to compare.');
+        return;
+      }
+    }
+
+    submittingRef.current = true;
+    setLoading(true);
+    setError('');
+    setPartialWarning('');
+    setResults(null);
+    setPage(1);
+
+    const items = mode === 'drugs' ? selDrugs.map(d => d.value) : selCells.map(c => c.value);
+    const totalBatches = Math.ceil(items.length / BATCH_SIZE);
+    const allRows = [];
+    const failedItems = [];
+    let lastErrMsg = '';
+
     try {
-      if (mode === 'drugs') {
-        if (!selCell) {
-          setError('Please select a cancer cell line first.');
-          setLoading(false);
-          return;
+      for (let i = 0; i < items.length; i += BATCH_SIZE) {
+        const chunk = items.slice(i, i + BATCH_SIZE);
+        const batchIdx = Math.floor(i / BATCH_SIZE) + 1;
+        setProgress({
+          batch: batchIdx,
+          totalBatches,
+          completed: i,
+          total: items.length,
+        });
+
+        try {
+          const data = mode === 'drugs'
+            ? await api.compareDrugs(selCell.value, chunk)
+            : await api.compareCells(selDrug.value, chunk);
+          const rows = Array.isArray(data) ? data : [];
+          rows.forEach((r) => {
+            if (r?.error || r?.mean == null) {
+              failedItems.push(r?.drug || r?.cell || 'unknown');
+              if (r?.error) lastErrMsg = r.error;
+            } else {
+              allRows.push(r);
+            }
+          });
+        } catch (batchErr) {
+          lastErrMsg = batchErr?.message || 'Request failed or timed out';
+          chunk.forEach((item) => failedItems.push(item));
         }
-        if (selDrugs.length < 2) {
-          setError('Please select at least 2 drugs to compare (up to 6).');
-          setLoading(false);
-          return;
-        }
-        const data = await api.compareDrugs(selCell.value, selDrugs.map(d => d.value));
-        setResults(data);
+      }
+
+      if (allRows.length === 0) {
+        setError(lastErrMsg || 'All comparison requests failed. Please ensure the server and prediction engine are running.');
+        setResults(null);
       } else {
-        if (!selDrug) {
-          setError('Please select a drug / compound first.');
-          setLoading(false);
-          return;
+        allRows.sort((a, b) => (b.mean ?? -99) - (a.mean ?? -99));
+        setResults(allRows);
+        if (failedItems.length > 0) {
+          setPartialWarning(
+            `${failedItems.length} of ${items.length} comparison items failed or timed out (${lastErrMsg || 'request error'}); displaying ${allRows.length} completed results.`
+          );
         }
-        if (selCells.length < 2) {
-          setError('Please select at least 2 cancer cell lines to compare (up to 6).');
-          setLoading(false);
-          return;
-        }
-        const data = await api.compareCells(selDrug.value, selCells.map(c => c.value));
-        setResults(data);
       }
     } catch (e) {
-      setError(e.message);
+      setError(e.message || 'Comparison failed.');
     } finally {
+      setProgress(null);
       setLoading(false);
+      submittingRef.current = false;
     }
   };
 
@@ -217,43 +280,66 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
     if (!results) return;
     if (mode === 'drugs') {
       downloadCSV(
-        `Compare_Drugs_${selCell?.value}.csv`,
-        ['Drug', 'Predicted log-IC50', '95% CI', 'Actual log-IC50', 'Sensitivity', 'Confidence'],
-        results.map(r => [
-          r.drug,
-          r.mean?.toFixed(4),
-          `[${r.lower_ci?.toFixed(2)},${r.upper_ci?.toFixed(2)}]`,
-          r.actual_ic50?.toFixed(4) ?? 'N/A',
-          r.sensitivity_label,
-          r.confidence_label,
-        ]),
+        `OncoPath_Compare_Drugs_${selCell?.value}.csv`,
+        ['Drug', 'Predicted -log10(IC50) (MC Mean)', 'Est. IC50', 'MC Std Dev', 'Approx. 95% Uncertainty Interval', 'Actual GDSC -log10(IC50)', 'Sensitivity Classification', 'MC Prediction Stability', 'Threshold Boundary Note'],
+        results.map(r => {
+          const unc = getUncertaintyInfo(r);
+          const overlap = checkThresholdOverlap(r.lower_ci, r.upper_ci, r.thresholds);
+          return [
+            r.drug,
+            r.mean?.toFixed(4),
+            responseToIC50(r.mean),
+            r.std?.toFixed(4) ?? 'N/A',
+            r.lower_ci != null ? `[${r.lower_ci.toFixed(3)}, ${r.upper_ci?.toFixed(3)}]` : 'N/A',
+            r.actual_ic50?.toFixed(4) ?? 'N/A',
+            r.sensitivity_label,
+            unc.label,
+            overlap.overlaps ? overlap.crossedCutoffs.join(', ') : 'Clear margin',
+          ];
+        }),
       );
     } else {
       downloadCSV(
-        `Compare_Cells_${selDrug?.value}.csv`,
-        ['Cell', 'Tissue', 'Predicted log-IC50', '95% CI', 'Actual log-IC50', 'Confidence'],
-        results.map(r => [
-          r.cell,
-          r.tissue,
-          r.mean?.toFixed(4),
-          `[${r.lower_ci?.toFixed(2)},${r.upper_ci?.toFixed(2)}]`,
-          r.actual_ic50?.toFixed(4) ?? 'N/A',
-          r.confidence_label,
-        ]),
+        `OncoPath_Compare_Cells_${selDrug?.value}.csv`,
+        ['Cell Line', 'Tissue', 'Predicted -log10(IC50) (MC Mean)', 'Est. IC50', 'MC Std Dev', 'Approx. 95% Uncertainty Interval', 'Actual GDSC -log10(IC50)', 'Sensitivity Classification', 'MC Prediction Stability', 'Threshold Boundary Note'],
+        results.map(r => {
+          const unc = getUncertaintyInfo(r);
+          const overlap = checkThresholdOverlap(r.lower_ci, r.upper_ci, r.thresholds);
+          return [
+            r.cell,
+            r.tissue,
+            r.mean?.toFixed(4),
+            responseToIC50(r.mean),
+            r.std?.toFixed(4) ?? 'N/A',
+            r.lower_ci != null ? `[${r.lower_ci.toFixed(3)}, ${r.upper_ci?.toFixed(3)}]` : 'N/A',
+            r.actual_ic50?.toFixed(4) ?? 'N/A',
+            r.sensitivity_label,
+            unc.label,
+            overlap.overlaps ? overlap.crossedCutoffs.join(', ') : 'Clear margin',
+          ];
+        }),
       );
     }
   };
 
-  const maxIC50 = results ? Math.max(...results.map(r => r.mean ?? 0)) : 1;
+  const validMeans = results ? results.filter(r => r.mean != null).map(r => r.mean) : [];
+  const minIC50 = validMeans.length ? Math.min(...validMeans) : -2;
+  const maxIC50 = validMeans.length ? Math.max(...validMeans) : 1;
+  const totalResults = results ? results.length : 0;
+  const totalPages = Math.max(1, Math.ceil(totalResults / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const paginatedResults = results
+    ? results.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE)
+    : [];
 
   return (
     <section className="section active">
       <div className="head">
         <div>
-          <h2>Drug and Cell Comparison</h2>
-          <p>Side-by-side real model predictions for multiple drugs or cell lines.</p>
+          <h2>Drug & Cell Line Multi-Comparison</h2>
+          <p>Side-by-side neural network predictions, MC Dropout uncertainty intervals, and GDSC reference comparisons.</p>
         </div>
-        <span className="pill">Real predictions</span>
+        <span className="pill">Same Model &amp; Scale</span>
       </div>
 
       <div className="stack">
@@ -261,13 +347,15 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
           <div className="btn-group" style={{ marginBottom: 16 }}>
             <button
               className={`btn ${mode === 'drugs' ? '' : 'alt'}`}
-              onClick={() => { setMode('drugs'); setResults(null); setError(''); }}
+              disabled={loading}
+              onClick={() => { setMode('drugs'); setResults(null); setError(''); setPartialWarning(''); setPage(1); }}
             >
               ⚖️ Compare Drugs
             </button>
             <button
               className={`btn ${mode === 'cells' ? '' : 'alt'}`}
-              onClick={() => { setMode('cells'); setResults(null); setError(''); }}
+              disabled={loading}
+              onClick={() => { setMode('cells'); setResults(null); setError(''); setPartialWarning(''); setPage(1); }}
             >
               🧬 Compare Cell Lines
             </button>
@@ -289,11 +377,31 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
               </div>
 
               <div className="field" style={{ marginBottom: 14 }}>
-                <label>
-                  Drugs to compare ({selDrugs.length}/6 selected
-                  {selCell ? ` — ${testedDrugOpts.length} tested drugs available for this cell line` : ' — select a cell line first'}
-                  )
-                </label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                  <label style={{ margin: 0 }}>
+                    Drugs to compare ({selDrugs.length} selected
+                    {selCell ? ` — ${testedDrugOpts.length} tested drugs available for this cell line` : ' — select a cell line first'}
+                    )
+                  </label>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn alt small"
+                      disabled={loading || !selCell || loadingValidDrugs || testedDrugOpts.length === 0 || selDrugs.length === testedDrugOpts.length}
+                      onClick={() => setSelDrugs(testedDrugOpts)}
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      className="btn alt small"
+                      disabled={loading || selDrugs.length === 0}
+                      onClick={() => setSelDrugs([])}
+                    >
+                      Clear All
+                    </button>
+                  </div>
+                </div>
                 <Select
                   isMulti={true}
                   isSearchable={true}
@@ -309,10 +417,9 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
                       : loadingValidDrugs
                       ? "Loading tested drugs…"
                       : testedDrugOpts.length > 0
-                      ? `Type to search & select from ${testedDrugOpts.length} tested drugs (choose 2–6)…`
+                      ? `Type to search & select from ${testedDrugOpts.length} tested drugs (minimum 2)…`
                       : "No tested drugs found for this cell line in the dataset."
                   }
-                  isOptionDisabled={(opt) => selDrugs.length >= 6 && !selDrugs.some(d => d.value === opt.value)}
                   styles={ss}
                 />
               </div>
@@ -333,11 +440,31 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
               </div>
 
               <div className="field" style={{ marginBottom: 14 }}>
-                <label>
-                  Cell lines to compare ({selCells.length}/6 selected
-                  {selDrug ? ` — ${testedCellOpts.length} tested cell lines available for this drug` : ' — select a drug first'}
-                  )
-                </label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                  <label style={{ margin: 0 }}>
+                    Cell lines to compare ({selCells.length} selected
+                    {selDrug ? ` — ${testedCellOpts.length} tested cell lines available for this drug` : ' — select a drug first'}
+                    )
+                  </label>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn alt small"
+                      disabled={loading || !selDrug || loadingValidCells || testedCellOpts.length === 0 || selCells.length === testedCellOpts.length}
+                      onClick={() => setSelCells(testedCellOpts)}
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      className="btn alt small"
+                      disabled={loading || selCells.length === 0}
+                      onClick={() => setSelCells([])}
+                    >
+                      Clear All
+                    </button>
+                  </div>
+                </div>
                 <Select
                   isMulti={true}
                   isSearchable={true}
@@ -353,21 +480,35 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
                       : loadingValidCells
                       ? "Loading tested cell lines…"
                       : testedCellOpts.length > 0
-                      ? `Type to search & select from ${testedCellOpts.length} tested cell lines (choose 2–6)…`
+                      ? `Type to search & select from ${testedCellOpts.length} tested cell lines (minimum 2)…`
                       : "No tested cell lines found for this drug in the dataset."
                   }
-                  isOptionDisabled={(opt) => selCells.length >= 6 && !selCells.some(c => c.value === opt.value)}
                   styles={ss}
                 />
               </div>
             </>
           )}
 
-          {error && <p style={{ color: 'var(--red)', margin: '8px 0' }}>⚠ {error}</p>}
+          {error && (
+            <div className="notice" style={{ borderColor: 'var(--red)', background: 'rgba(255,93,115,0.12)', margin: '10px 0' }}>
+              <b style={{ color: 'var(--red)' }}>⚠ Comparison Error:</b> {error}
+            </div>
+          )}
 
-          <button className="btn" onClick={handleCompare} disabled={loading || (mode === 'drugs' ? selDrugs.length < 2 : selCells.length < 2)}>
-            {loading ? '⏳ Computing…' : 'Compare →'}
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <button className="btn" onClick={handleCompare} disabled={loading || (mode === 'drugs' ? selDrugs.length < 2 : selCells.length < 2)}>
+              {loading
+                ? progress
+                  ? `⏳ Processing batch ${progress.batch} of ${progress.totalBatches} (${progress.completed}/${progress.total})…`
+                  : '⏳ Computing Side-by-Side Predictions…'
+                : 'Compare →'}
+            </button>
+            {loading && progress && progress.totalBatches > 1 && (
+              <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                Completed {progress.completed} of {progress.total} items across {progress.totalBatches} batches
+              </span>
+            )}
+          </div>
         </div>
 
         {results && (
@@ -376,39 +517,80 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
               <h3 style={{ margin: 0 }}>
                 {mode === 'drugs'
                   ? `Drug comparison for ${selCell?.label || selCell?.value}`
-                  : `Cell line comparison for ${selDrug?.value}`}
+                  : `Cell line comparison for ${selDrug?.value}`}{' '}
+                <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--muted)' }}>({totalResults} items)</span>
               </h3>
-              <button className="btn alt small" onClick={handleCSV}>⬇ CSV</button>
+              <button className="btn alt small" onClick={handleCSV}>⬇ Export All ({totalResults}) CSV</button>
             </div>
+
+            {partialWarning && (
+              <div className="notice" style={{ borderColor: 'var(--yellow)', background: 'rgba(255,204,102,0.1)', marginBottom: 12 }}>
+                <b style={{ color: 'var(--yellow)' }}>Partial Result Warning:</b> {partialWarning}
+              </div>
+            )}
 
             <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                 <thead>
                   <tr style={{ borderBottom: '1px solid var(--line)', color: 'var(--muted)', fontSize: 11 }}>
-                    <th style={{ textAlign: 'left', padding: '8px 4px' }}>{mode === 'drugs' ? 'Drug' : 'Cell Line'}</th>
-                    {mode === 'cells' && <th style={{ textAlign: 'left', padding: '8px 4px' }}>Tissue</th>}
-                    <th style={{ textAlign: 'left', padding: '8px 4px' }}>Predicted</th>
-                    <th style={{ textAlign: 'left', padding: '8px 4px' }}>95% CI</th>
-                    <th style={{ textAlign: 'left', padding: '8px 4px' }}>Actual</th>
-                    <th style={{ textAlign: 'left', padding: '8px 4px' }}>Sensitivity</th>
-                    <th style={{ textAlign: 'left', padding: '8px 4px' }}>Response bar</th>
+                    <th style={{ textAlign: 'left', padding: '8px 6px' }}>{mode === 'drugs' ? 'Drug' : 'Cell Line'}</th>
+                    {mode === 'cells' && <th style={{ textAlign: 'left', padding: '8px 6px' }}>Tissue</th>}
+                    <th style={{ textAlign: 'left', padding: '8px 6px' }}>Predicted −log₁₀(IC₅₀)</th>
+                    <th style={{ textAlign: 'left', padding: '8px 6px' }}>Approx. 95% Uncertainty</th>
+                    <th
+                      style={{ textAlign: 'left', padding: '8px 6px' }}
+                      title="Consistency across 30 Monte Carlo Dropout forward passes (Stable: σ < 0.150, Moderately Stable: 0.150–0.205, Variable: σ ≥ 0.205)."
+                    >
+                      MC Prediction Stability
+                    </th>
+                    <th style={{ textAlign: 'left', padding: '8px 6px' }}>Actual GDSC</th>
+                    <th style={{ textAlign: 'left', padding: '8px 6px' }}>Sensitivity</th>
+                    <th style={{ textAlign: 'left', padding: '8px 6px' }}>Response bar</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {results.map((r, i) => {
+                  {paginatedResults.map((r, i) => {
                     const z = r.sensitivity_label;
-                    const pct = Math.max(5, Math.min(100, ((r.mean - (maxIC50 - 2)) / 2.5) * 100));
+                    const unc = getUncertaintyInfo(r);
+                    const overlap = checkThresholdOverlap(r.lower_ci, r.upper_ci, r.thresholds);
+                    const span = Math.max(0.1, maxIC50 - minIC50);
+                    const pct = r.mean != null
+                      ? (validMeans.length > 1 ? Math.round(15 + 85 * ((r.mean - minIC50) / span)) : 65)
+                      : 0;
                     return (
                       <tr key={i} style={{ borderBottom: '1px solid var(--line)' }}>
-                        <td style={{ padding: '10px 4px', fontWeight: 700 }}>{mode === 'drugs' ? r.drug : r.cell}</td>
-                        {mode === 'cells' && <td style={{ padding: '10px 4px', color: 'var(--muted)', fontSize: 11 }}>{r.tissue}</td>}
-                        <td style={{ padding: '10px 4px' }}>{r.mean?.toFixed(3)} <span style={{ color: 'var(--muted)', fontSize: 10 }}>log</span></td>
-                        <td style={{ padding: '10px 4px', color: 'var(--muted)', fontSize: 11 }}>[{r.lower_ci?.toFixed(2)}, {r.upper_ci?.toFixed(2)}]</td>
-                        <td style={{ padding: '10px 4px', color: 'var(--cyan)', fontSize: 11 }}>{r.actual_ic50?.toFixed(3) ?? 'N/A'}</td>
-                        <td style={{ padding: '10px 4px' }}>
+                        <td style={{ padding: '10px 6px', fontWeight: 700 }}>{mode === 'drugs' ? r.drug : r.cell}</td>
+                        {mode === 'cells' && <td style={{ padding: '10px 6px', color: 'var(--muted)', fontSize: 11 }}>{r.tissue}</td>}
+                        <td style={{ padding: '10px 6px' }}>
+                          <div>
+                            <b>{r.mean != null ? r.mean.toFixed(3) : 'N/A'}</b>{' '}
+                            <span style={{ color: 'var(--muted)', fontSize: 10 }}>−log₁₀(IC₅₀)</span>
+                          </div>
+                          {r.mean != null && (
+                            <small style={{ color: 'var(--muted)', fontSize: 11 }}>~{responseToIC50(r.mean)}</small>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 6px', color: 'var(--muted)', fontSize: 11 }}>
+                          {r.lower_ci != null ? `[${r.lower_ci.toFixed(2)}, ${r.upper_ci?.toFixed(2)}]` : 'N/A'}
+                          {r.std != null && (
+                            <div style={{ fontSize: 10 }}>σ = {r.std.toFixed(3)}</div>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 6px' }}>
+                          <span className={`badge ${unc.badgeClass}`}>{unc.label}</span>
+                          {overlap.overlaps && (
+                            <div style={{ fontSize: 10, color: 'var(--yellow)', marginTop: 4 }} title={overlap.message}>
+                              ⚠ Crosses {overlap.crossedCutoffs.join('/')}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 6px', color: 'var(--cyan)', fontSize: 11 }}>
+                          {r.actual_ic50 != null ? `${r.actual_ic50.toFixed(3)} (${responseToIC50(r.actual_ic50)})` : 'N/A'}
+                        </td>
+                        <td style={{ padding: '10px 6px' }}>
                           <span className={`badge ${z === 'Sensitive' ? 'b-green' : z === 'Resistant' ? 'b-red' : 'b-yellow'}`}>{z}</span>
                         </td>
-                        <td style={{ padding: '10px 4px', minWidth: 120 }}>
+                        <td style={{ padding: '10px 6px', minWidth: 120 }}>
                           <div className="track">
                             <div className="fill" style={{ width: `${pct}%`, background: z === 'Sensitive' ? 'var(--green)' : z === 'Resistant' ? 'var(--red)' : 'var(--yellow)' }} />
                           </div>
@@ -418,6 +600,29 @@ export default function CompareView({ drugs: initialDrugs, cells: initialCells, 
                   })}
                 </tbody>
               </table>
+            </div>
+
+            {totalResults > PAGE_SIZE && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, flexWrap: 'wrap', gap: 10 }}>
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, totalResults)} of {totalResults} results
+                </span>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn alt small" disabled={safePage <= 1} onClick={() => setPage(1)}>First</button>
+                  <button type="button" className="btn alt small" disabled={safePage <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>← Prev</button>
+                  <span style={{ fontSize: 12, fontWeight: 600, padding: '0 6px' }}>Page {safePage} of {totalPages}</span>
+                  <button type="button" className="btn alt small" disabled={safePage >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>Next →</button>
+                  <button type="button" className="btn alt small" disabled={safePage >= totalPages} onClick={() => setPage(totalPages)}>Last</button>
+                </div>
+              </div>
+            )}
+
+            <div className="notice" style={{ marginTop: 14, fontSize: 11, lineHeight: 1.6 }}>
+              <b>Methodological &amp; Stochastic Inference Note:</b> Multi-comparison executes the exact same PathDSP FNN model, 30-pass Monte Carlo Dropout (p = 0.10),
+              and drug-specific GDSC Q25/Q75 classification thresholds as the single-drug module. <b>MC Prediction Stability</b> (Stable: σ &lt; 0.150, Moderately Stable: 0.150–0.205, Variable: σ ≥ 0.205) reflects consistency across repeated stochastic forward passes. Because MC Dropout samples stochastic sub-networks at inference time,
+              repeated runs may produce slightly different mean predictions. Approximate 95% uncertainty intervals are Gaussian spread estimates (not clinically validated confidence intervals).
+              <br />
+              <b>Academic Disclaimer:</b> These comparative outputs reflect computational GDSC cell-line modeling for research evaluation only and do not constitute clinical treatment recommendations.
             </div>
           </div>
         )}

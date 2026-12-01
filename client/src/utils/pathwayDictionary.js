@@ -5,67 +5,67 @@
 export const PATHWAY_ANNOTATIONS = {
   'PI3K': {
     full: 'PI3K–AKT–mTOR Signalling',
-    summary: 'A key survival and proliferation axis. Hyperactivation is common in many cancers and can drive resistance to cytotoxic drugs.',
+    summary: 'Key survival and proliferation pathway. Hyperactivation is frequently observed in tumors and is often associated with altered sensitivity or resistance to targeted and cytotoxic agents.',
   },
   'MAPK': {
     full: 'MAPK / ERK Signalling',
-    summary: 'Mitogenic signalling cascade downstream of receptor tyrosine kinases (e.g. EGFR, RAS). Frequently mutated in lung, colorectal, and melanoma.',
+    summary: 'Mitogenic signalling cascade downstream of receptor tyrosine kinases (e.g. EGFR, RAS), commonly altered in lung, colorectal, and melanoma models.',
   },
   'APOPTOSIS': {
     full: 'Apoptosis Pathway',
-    summary: 'Programmed cell death. Defects allow cancer cells to evade cytotoxic drugs; activation increases drug sensitivity.',
+    summary: 'Programmed cell death regulation. Pathway defects are frequently associated with reduced cytotoxic sensitivity, while intact apoptotic signalling often correlates with drug responsiveness.',
   },
   'CELL_CYCLE': {
     full: 'Cell Cycle Regulation',
-    summary: 'Controls progression through G1/S and G2/M checkpoints. Dysregulation allows unlimited proliferation.',
+    summary: 'Regulates progression through G1/S and G2/M checkpoints. Alterations in checkpoint pathways are associated with differential sensitivity to antiproliferative agents.',
   },
   'TP53': {
     full: 'TP53 / p53 Tumour Suppressor',
-    summary: 'The guardian of the genome. Mutant TP53 impairs apoptosis and DNA damage responses, often correlating with drug resistance.',
+    summary: 'Central DNA-damage response and apoptosis regulator. Loss or mutation of TP53 is often associated with altered apoptotic thresholds and resistance phenotypes.',
   },
   'BRCA': {
     full: 'BRCA1/2 DNA Repair',
-    summary: 'Homologous recombination repair genes. Loss creates synthetic lethality with PARP inhibitors.',
+    summary: 'Homologous recombination DNA repair genes; deficiency is classically associated with sensitivity to PARP inhibitors in synthetic-lethality models.',
   },
   'EGFR': {
     full: 'EGFR Receptor Signalling',
-    summary: 'Epidermal growth factor receptor. Mutations or amplifications drive oncogenesis; targeted by erlotinib, gefitinib, etc.',
+    summary: 'Epidermal growth factor receptor signalling; activating alterations are associated with response to EGFR-targeted tyrosine kinase inhibitors (e.g. erlotinib, gefitinib).',
   },
   'WNT': {
     full: 'WNT / β-Catenin Pathway',
-    summary: 'Developmental signalling pathway; dysregulation promotes cancer stem cell maintenance and metastasis.',
+    summary: 'Developmental signalling pathway; dysregulation is associated with cancer stem-like phenotypes and altered therapeutic response.',
   },
   'NOTCH': {
     full: 'NOTCH Signalling',
-    summary: 'Controls cell fate decisions; often dysregulated in haematological malignancies.',
+    summary: 'Regulates cell-fate determination; recurrently altered in several haematological and solid-tumour cell line models.',
   },
   'VEGF': {
     full: 'VEGF Angiogenesis',
-    summary: 'Promotes new blood vessel formation, enabling tumour growth beyond diffusion limits.',
+    summary: 'Vascular endothelial growth factor signalling involved in angiogenesis and receptor tyrosine kinase pathway crosstalk.',
   },
   'JAK': {
     full: 'JAK–STAT Signalling',
-    summary: 'Mediates cytokine and growth factor responses; frequently activated in blood cancers.',
+    summary: 'Mediates cytokine and growth-factor signal transduction; frequently activated in haematological malignancy models.',
   },
   'PARP': {
     full: 'PARP-mediated DNA Repair',
-    summary: 'Base excision repair enzyme; inhibited by PARP inhibitors for synthetic lethality in BRCA-deficient tumours.',
+    summary: 'Single-strand DNA repair pathway targeted by PARP inhibitors, particularly studied in homologous-recombination-deficient models.',
   },
   'ATM': {
     full: 'ATM / DNA Damage Response',
-    summary: 'Key sensor of double-strand breaks; activates p53 and cell cycle checkpoints.',
+    summary: 'Sensor of DNA double-strand breaks that signals to p53 and cell-cycle checkpoint proteins.',
   },
   'CDK': {
     full: 'Cyclin-Dependent Kinase Activity',
-    summary: 'Drives G1→S and G2→M cell-cycle transitions; targeted by CDK4/6 inhibitors in breast cancer.',
+    summary: 'Regulates G1→S and G2→M transitions; targeted by CDK4/6 and cell-cycle kinase inhibitors.',
   },
   'MYC': {
     full: 'MYC Transcription Factor',
-    summary: 'Master regulator of cell growth; amplified or over-expressed in many aggressive tumours.',
+    summary: 'Transcriptional regulator of cell growth and metabolism; elevated expression or amplification is observed across aggressive tumour models.',
   },
   'RAS': {
     full: 'RAS Oncogene Signalling',
-    summary: 'Upstream activator of MAPK and PI3K pathways; mutated in ~30% of human cancers.',
+    summary: 'Upstream GTPase activator of MAPK and PI3K cascades; frequently mutated across human cancer cell lines.',
   },
 };
 
@@ -92,37 +92,37 @@ export const GLOSSARY_TERMS = [
   {
     category: 'Pharmacology',
     term: 'Log-IC50',
-    definition: 'IC50 expressed on a base-10 logarithmic scale. This normalises the wide range of drug concentrations. The PathDSP model predicts log-IC50 directly.',
+    definition: 'In PathDSP, the target is −log₁₀(IC₅₀ in µM). Because of the negative sign, higher values correspond to smaller IC₅₀ values (greater drug potency and cellular sensitivity).',
   },
   {
     category: 'Pharmacology',
     term: 'Sensitive',
-    definition: 'Cells whose predicted IC50 falls in the bottom quartile (Q25) of all responses to that drug. The cancer is likely responsive at clinically relevant concentrations.',
+    definition: 'Cells whose predicted response −log₁₀(IC₅₀) falls in the top quartile (≥ Q75) of all tested responses for that compound. The cancer is responsive at low drug concentrations.',
   },
   {
     category: 'Pharmacology',
     term: 'Resistant',
-    definition: 'Cells whose predicted IC50 falls above the top quartile (Q75). The cancer requires very high drug concentrations for 50% inhibition, suggesting poor response.',
+    definition: 'Cells whose predicted response −log₁₀(IC₅₀) falls in the bottom quartile (≤ Q25). The cancer requires elevated drug concentrations for 50% inhibition, indicating cellular resistance.',
   },
   {
     category: 'Deep Learning',
     term: 'FNN',
-    definition: 'Feedforward Neural Network. The PathDSP model architecture — a stack of fully connected layers with dropout regularisation trained on GDSC data.',
+    definition: 'Feedforward Neural Network. The PathDSP model architecture consists of 4 hidden layers (1000, 800, 500, 100 units) with ELU activations and 0.1 dropout.',
   },
   {
     category: 'Deep Learning',
     term: 'MC-Dropout',
-    definition: 'Monte-Carlo Dropout. Dropout is left active during inference; running 30 forward passes produces a distribution of predictions from which mean and standard deviation (uncertainty) are calculated.',
+    definition: 'Monte-Carlo Dropout. Dropout (p=0.10) is kept active during inference; running 30 forward passes produces a distribution from which mean and sample standard deviation are calculated to estimate epistemic model uncertainty. Low model uncertainty reflects prediction stability, not guaranteed accuracy.',
   },
   {
     category: 'Deep Learning',
-    term: '95% Confidence Interval',
-    definition: 'The range [μ − 1.96σ, μ + 1.96σ] derived from the MC-Dropout distribution. With high probability (95%) the true prediction lies within this interval.',
+    term: 'Approximate Uncertainty Interval',
+    definition: 'The approximate interval [μ − 1.96σ, μ + 1.96σ] derived from the 30 stochastic MC-Dropout passes. It estimates model spread under a Gaussian approximation and is not a clinically validated confidence interval.',
   },
   {
     category: 'Explainability',
     term: 'SHAP',
-    definition: 'SHapley Additive exPlanations. A game-theory-based method that attributes the prediction of each sample to its individual input features, satisfying efficiency, symmetry, and linearity axioms.',
+    definition: 'SHapley Additive exPlanations. A game-theory-based method that attributes deterministic model inference f(x) to each of the 1,031 input features, satisfying local accuracy: E[f(x)] + Σφᵢ = f(x).',
   },
   {
     category: 'Explainability',

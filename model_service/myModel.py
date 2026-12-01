@@ -1,9 +1,10 @@
 """
-Feedforward model construct
-    number of hidden layers:5
-
-    neural units of hidden layers: [2000, 1000, 800, 500, 100]
-    activation function: elu
+Feedforward model construct (PathDSP FNN)
+    number of hidden layers: 4
+    neural units of hidden layers: [1000, 800, 500, 100]
+    output units: 1 (predicting -log10(IC50))
+    activation function: ELU
+    dropout probability: 0.1
 """
 
 import torch as tch

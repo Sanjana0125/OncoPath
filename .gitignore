@@ -4,18 +4,29 @@ node_modules/
 # Python cache
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
 # Virtual environments
 venv/
 .venv/
 
-# Environment variables
+# Environment variables (keep .env.example templates tracked)
 .env
 .env.*
+!.env.example
 
-# Build files
+# Build, coverage, logs, and temporary archives
 build/
 dist/
+coverage/
+.eslintcache
+*.log
+npm-debug.log*
+*.gz
+
+# Backup folders and backup snapshots
+_backup_*/
+model_service/shap_background_backup_original.pt
 
 # IDE and OS files
 .vscode/
@@ -23,8 +34,10 @@ dist/
 .DS_Store
 Thumbs.db
 
-# Massive Data Files
+# Oversized dataset (593 MB raw / 192.83 MB gzip - exceeds GitHub 100 MB limit;
+# hosted externally via GitHub Release / HF Dataset and auto-downloaded in cloud via DATA_URL)
 input.txt
-metadata.csv
-model_service/PathDSP_run.FNN.cv_10best_model.pt
-model_service/shap_background.pt
+input.txt.gz
+
+# Note: Trained checkpoint (8.72 MiB), SHAP background (807 KiB), and server/metadata.csv (932 KiB)
+# are intentionally included in Git so deployments have model weights and metadata ready.

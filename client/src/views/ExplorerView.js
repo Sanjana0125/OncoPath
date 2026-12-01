@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import Select from '../components/OptimizedSelect';
 import { api, downloadCSV } from '../utils/api';
 
-export default function ExplorerView({ drugs: initialDrugs, cells: initialCells, onSelectPrediction }) {
+export default function ExplorerView({ drugs: initialDrugs, cells: initialCells, stats, onSelectPrediction }) {
   const [drugList, setDrugList] = useState(initialDrugs || []);
   const [cellList, setCellList] = useState(initialCells || []);
 
@@ -138,8 +138,8 @@ export default function ExplorerView({ drugs: initialDrugs, cells: initialCells,
   const handleCSV = () => {
     if (!data) return;
     downloadCSV(
-      'PathDSP_Explorer.csv',
-      ['Drug', 'Cell Line', 'Tissue', 'Cancer Type', 'Actual log-IC50'],
+      'OncoPath_Explorer.csv',
+      ['Drug', 'Cell Line', 'Tissue', 'Cancer Type', 'Measured GDSC -log10(IC50)'],
       data.results.map(r => [
         r.drug,
         r.cell,
@@ -151,15 +151,16 @@ export default function ExplorerView({ drugs: initialDrugs, cells: initialCells,
   };
 
   const totalPages = data ? Math.ceil(data.total / limit) : 1;
+  const datasetTotal = (data?.dataset_total ?? stats?.pairs ?? 37732).toLocaleString();
 
   return (
     <section className="section active">
       <div className="head">
         <div>
           <h2>Prediction Explorer</h2>
-          <p>Browse, filter and inspect all {data?.total?.toLocaleString() ?? '37,732'} drug–cell pairs from the GDSC benchmark dataset.</p>
+          <p>Browse, filter and inspect all {datasetTotal} measured drug–cell line pairs from the GDSC benchmark dataset in OncoPath.</p>
         </div>
-        <span className="pill">Real dataset</span>
+        <span className="pill">Measured GDSC Reference</span>
       </div>
 
       <div className="stack">
@@ -232,15 +233,18 @@ export default function ExplorerView({ drugs: initialDrugs, cells: initialCells,
 
         {data && (
           <div className="panel">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 10 }}>
               <h3 style={{ margin: 0 }}>
-                Matched: {data.total.toLocaleString()} pairs
+                Filtered Records: {data.total.toLocaleString()} of {datasetTotal} pairs
                 {data.total > 0 && ` (page ${page} of ${totalPages})`}
               </h3>
               <button className="btn alt small" onClick={handleCSV} disabled={data.results.length === 0}>
                 ⬇ CSV (this page)
               </button>
             </div>
+            <p className="hint" style={{ marginBottom: 12 }}>
+              Values displayed below are <b>measured GDSC laboratory responses</b> (not model predictions). Click <b>Analyze →</b> on any row to run live OncoPath neural network inference, MC Dropout uncertainty, and SHAP attributions.
+            </p>
 
             {data.results.length === 0 ? (
               <p className="hint">No drug–cell pairs match your filter criteria.</p>
@@ -248,8 +252,8 @@ export default function ExplorerView({ drugs: initialDrugs, cells: initialCells,
               <div style={{ overflowX: 'auto' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                   <thead>
-                    <tr style={{ borderBottom: '1px solid var(--line)', color: 'var(--muted)', fontSize: 10, letterSpacing: '0.08em' }}>
-                      {['Drug', 'Cell Line', 'Tissue', 'Cancer Type', 'Actual log-IC50', 'Action'].map(h => (
+                    <tr style={{ borderBottom: '1px solid var(--line)', color: 'var(--muted)', fontSize: 11, letterSpacing: '0.04em' }}>
+                      {['Drug', 'Cell Line', 'Tissue', 'Cancer Type', 'Measured GDSC −log₁₀(IC₅₀)', 'Action'].map(h => (
                         <th key={h} style={{ textAlign: 'left', padding: '8px 6px', whiteSpace: 'nowrap' }}>{h}</th>
                       ))}
                     </tr>

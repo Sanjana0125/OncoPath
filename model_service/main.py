@@ -68,9 +68,34 @@ def _to_tensor(features):
 
 # ---- Routes ----
 
+# Empirically calibrated MC Dropout stability cutoffs across 500 diverse GDSC benchmark samples (30 passes, p=0.10):
+#   ~75th percentile (73.4% < 0.1500) -> Stable
+#   75th-95th percentile (21.0% in [0.1500, 0.2050)) -> Moderately Stable
+#   >= 95th percentile cutoff (0.2050, 5.6% >= 0.2050) -> Variable
+MC_STD_LOW_CUTOFF = 0.1500
+MC_STD_CUTOFF     = 0.2050
+
+
+def classify_uncertainty(std_val: float):
+    if std_val < MC_STD_LOW_CUTOFF:
+        return "low", "Stable"
+    elif std_val < MC_STD_CUTOFF:
+        return "moderate", "Moderately Stable"
+    return "high", "Variable"
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "n_inputs": N_INPUTS, "base_value": BASE_VALUE}
+    return {
+        "status": "ok",
+        "n_inputs": N_INPUTS,
+        "base_value": BASE_VALUE,
+        "target": "-log10(IC50)",
+        "concentration_units": "micromolar (µM)",
+        "dropout_p": 0.10,
+        "mc_passes": 30,
+        "bg_samples": int(background.shape[0]),
+    }
 
 
 # --- 3. Basic single prediction (used internally for fast rankings) ---
@@ -98,30 +123,35 @@ def predict_batch(req: BatchPredictRequest):
     return {"predictions": preds}
 
 
-# --- 5. Prediction with MC-Dropout Confidence & 95% CI ---
+# --- 5. Prediction with MC-Dropout Confidence & Approximate Uncertainty Interval ---
 @app.post("/predict_with_confidence")
 def predict_with_confidence(req: PredictRequest, n_passes: int = 30):
     x = _to_tensor(req.features)
 
     with model_lock:
-        model.train()   # keep dropout active
+        model.train()   # keep dropout active for stochastic forward passes
         with torch.no_grad():
             preds = np.array([model(x).item() for _ in range(n_passes)])
         model.eval()
 
-    mean      = float(preds.mean())
-    std       = float(preds.std())
-    lower_ci  = mean - 1.96 * std
-    upper_ci  = mean + 1.96 * std
-    confidence = "high" if std < 0.2636 else "low"
+    mean       = float(preds.mean())
+    std        = float(preds.std(ddof=1)) if n_passes > 1 else float(preds.std())
+    lower_ci   = mean - 1.96 * std
+    upper_ci   = mean + 1.96 * std
+    uncertainty_level, uncertainty_label = classify_uncertainty(std)
 
     return {
-        "mean":              mean,
-        "std":               std,
-        "lower_ci":          lower_ci,
-        "upper_ci":          upper_ci,
-        "confidence_label":  confidence,
-        "base_value":        BASE_VALUE,
+        "mean":                   mean,
+        "std":                    std,
+        "lower_ci":               lower_ci,
+        "upper_ci":               upper_ci,
+        "n_passes":               n_passes,
+        "uncertainty_level":      uncertainty_level,
+        "uncertainty_label":      uncertainty_label,
+        "uncertainty_thresholds": {"low_max": MC_STD_LOW_CUTOFF, "high_min": MC_STD_CUTOFF},
+        "base_value":             BASE_VALUE,
+        "target":                 "-log10(IC50)",
+        "cutoff_threshold":       MC_STD_CUTOFF,
     }
 
 
@@ -147,18 +177,30 @@ def explain(req: ExplainRequest):
         with torch.no_grad():
             pred_val = float(model(x).item())
 
+    # Full attribution sum across all 1031 features
+    total_shap_sum = float(vals.sum())
+    additivity_residual = float(pred_val - (BASE_VALUE + total_shap_sum))
+
     # Sort all features by absolute SHAP magnitude
     sorted_indices = np.argsort(-np.abs(vals))
 
     # Apply limit
-    if req.limit is not None:
-        sorted_indices = sorted_indices[:req.limit]
+    limited_indices = sorted_indices[:req.limit] if req.limit is not None else sorted_indices
+
+    # Contribution of top features vs remaining features
+    top_shap_sum = float(vals[limited_indices].sum())
+    other_shap_sum = total_shap_sum - top_shap_sum
 
     return {
-        "base_value":      BASE_VALUE,
-        "predicted_value": pred_val,
+        "base_value":          BASE_VALUE,
+        "predicted_value":     pred_val,
+        "total_features":      N_INPUTS,
+        "total_shap_sum":      total_shap_sum,
+        "top_shap_sum":        top_shap_sum,
+        "other_shap_sum":      other_shap_sum,
+        "additivity_residual": additivity_residual,
         "top_features": [
-            {"index": int(i), "shap_value": float(vals[i])} for i in sorted_indices
+            {"index": int(i), "shap_value": float(vals[i])} for i in limited_indices
         ],
     }
 
@@ -171,10 +213,11 @@ if __name__ == "__main__":
             return s.connect_ex(('127.0.0.1', port)) == 0
 
     port = int(os.environ.get("PORT", 8000))
+    host = os.environ.get("HOST", "0.0.0.0" if "PORT" in os.environ else "127.0.0.1")
     if is_port_in_use(port) and "PORT" not in os.environ:
         print(f"Port {port} is already in use by another process. Automatically using port 8001...")
         port = 8001
 
-    print(f"Starting PathDSP Model Service on http://127.0.0.1:{port} ...")
-    uvicorn.run(app, host="127.0.0.1", port=port)
+    print(f"Starting PathDSP Model Service on http://{host}:{port} ...")
+    uvicorn.run(app, host=host, port=port)
 

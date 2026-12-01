@@ -45,9 +45,11 @@ export default function SemiCircularGauge({ value, thresholds, label, loading })
     return `M${ax.toFixed(1)} ${ay.toFixed(1)} A${R} ${R} 0 0 1 ${bx.toFixed(1)} ${by.toFixed(1)}`;
   };
 
-  // Map Q25/Q75 to arc fractions (0 = left, 1 = right)
-  const sensEnd = Math.max(0.05, Math.min(0.9, (q25 - minV) / (maxV - minV)));
-  const intEnd  = Math.max(sensEnd + 0.05, Math.min(0.95, (q75 - minV) / (maxV - minV)));
+  // Map Q25/Q75 to arc fractions (0 = left / resistant, 1 = right / sensitive)
+  // Lower values (<= Q25) indicate cell resistance
+  // Higher values (>= Q75) indicate cell sensitivity
+  const resEnd    = Math.max(0.05, Math.min(0.9, (q25 - minV) / (maxV - minV)));
+  const sensStart = Math.max(resEnd + 0.05, Math.min(0.95, (q75 - minV) / (maxV - minV)));
 
   const labelColor =
     label === 'Sensitive'    ? 'var(--green)'  :
@@ -57,16 +59,16 @@ export default function SemiCircularGauge({ value, thresholds, label, loading })
   return (
     <div className="gauge-wrap">
       <svg viewBox="0 0 280 165" className="gauge-svg">
-        {/* Color Arcs with rounded styling */}
-        <path d={arcPath(0, sensEnd)} stroke="var(--green)"  strokeWidth="22" fill="none" strokeLinecap="round" />
-        <path d={arcPath(sensEnd, intEnd)} stroke="var(--yellow)" strokeWidth="22" fill="none" strokeLinecap="butt" />
-        <path d={arcPath(intEnd, 1)}  stroke="var(--red)"    strokeWidth="22" fill="none" strokeLinecap="round" />
+        {/* Color Arcs: Left (Low/Resistant) -> Center (Intermediate) -> Right (High/Sensitive) */}
+        <path d={arcPath(0, resEnd)} stroke="var(--red)" strokeWidth="22" fill="none" strokeLinecap="round" />
+        <path d={arcPath(resEnd, sensStart)} stroke="var(--yellow)" strokeWidth="22" fill="none" strokeLinecap="butt" />
+        <path d={arcPath(sensStart, 1)} stroke="var(--green)" strokeWidth="22" fill="none" strokeLinecap="round" />
 
         {/* Major Tick Marks & Labels */}
         {[
           [0, minV.toFixed(1)],
-          [sensEnd, q25.toFixed(1)],
-          [intEnd, q75.toFixed(1)],
+          [resEnd, q25.toFixed(1)],
+          [sensStart, q75.toFixed(1)],
           [1, maxV.toFixed(1)]
         ].map(([t, lbl], idx) => {
           const [tx, ty] = polar(t);
@@ -88,7 +90,7 @@ export default function SemiCircularGauge({ value, thresholds, label, loading })
         })}
 
         <text x={CX} y={160} textAnchor="middle" fontSize="10" fontWeight="600" fill="var(--muted)" letterSpacing="0.05em">
-          LOG-IC50 SCALE
+          −LOG10(IC50) RESPONSE SCALE
         </text>
 
         {/* Animated Needle */}
@@ -116,7 +118,7 @@ export default function SemiCircularGauge({ value, thresholds, label, loading })
               {value.toFixed(3)}
             </strong>
             <small style={{ fontSize: '13px', color: 'var(--muted)', marginTop: '6px', display: 'block', fontWeight: '600', letterSpacing: '0.04em' }}>
-              PREDICTED LOG-IC50
+              PREDICTED −LOG10(IC50) RESPONSE
             </small>
           </>
         ) : (
@@ -143,16 +145,16 @@ export default function SemiCircularGauge({ value, thresholds, label, loading })
       {/* Spacious Legend */}
       <div className="gauge-legend" style={{ marginTop: '18px', gap: '20px' }}>
         <span>
-          <i style={{ background: 'var(--green)' }} />
-          Sensitive (Q₂₅ = {thresholds ? thresholds.q25.toFixed(2) : '—'})
+          <i style={{ background: 'var(--red)' }} />
+          Resistant (≤ Q₂₅ = {thresholds ? thresholds.q25.toFixed(2) : '—'})
         </span>
         <span>
           <i style={{ background: 'var(--yellow)' }} />
           Intermediate
         </span>
         <span>
-          <i style={{ background: 'var(--red)' }} />
-          Resistant (Q₇₅ = {thresholds ? thresholds.q75.toFixed(2) : '—'})
+          <i style={{ background: 'var(--green)' }} />
+          Sensitive (≥ Q₇₅ = {thresholds ? thresholds.q75.toFixed(2) : '—'})
         </span>
       </div>
     </div>
